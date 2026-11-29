@@ -91,3 +91,74 @@ import Testing
     #expect(normalizedURL["NS.relative"] as? String == "https://example.com")
     #expect(normalized["data"] as? String == "data:;base64,aGVsbG8=")
 }
+
+@Test private func unarchivesCyclicPayloadWithoutStackOverflow() throws {
+    let archive: JSONObject = [
+        "$archiver": "NSKeyedArchiver",
+        "$top": ["root": ["CF$UID": 1]],
+        "$objects": [
+            "$null",
+            ["self": ["CF$UID": 1], "name": "cycle"],
+        ],
+    ]
+
+    let payload = try #require(unarchiveKeyedPayload(archive) as? JSONObject)
+    #expect(payload["name"] as? String == "cycle")
+    #expect(payload["self"] == nil)
+}
+
+@Test private func unarchivesDeepBinaryDAGInLinearTime() throws {
+    var objects: [Any] = ["$null"]
+    let depth = 30
+    for i in 1...depth {
+        objects.append([
+            "a": ["CF$UID": i + 1],
+            "b": ["CF$UID": i + 1],
+        ])
+    }
+    objects.append("leaf")
+
+    let archive: JSONObject = [
+        "$archiver": "NSKeyedArchiver",
+        "$top": ["root": ["CF$UID": 1]],
+        "$objects": objects,
+    ]
+
+    let payload = try #require(unarchiveKeyedPayload(archive) as? JSONObject)
+    #expect(payload["a"] != nil)
+    #expect(payload["b"] != nil)
+}
+
+@Test private func literalStringResemblingCFKeyedArchiverUIDIsNotResolvedAsUID() throws {
+    let archive: JSONObject = [
+        "$archiver": "NSKeyedArchiver",
+        "$top": ["root": ["CF$UID": 1]],
+        "$objects": [
+            "$null",
+            "CFKeyedArchiverUID {value = 1}",
+        ],
+    ]
+
+    let payload = try #require(unarchiveKeyedPayload(archive) as? String)
+    #expect(payload == "CFKeyedArchiverUID {value = 1}")
+}
+
+@Test private func serverEventStateSyncThreadPreservesInt64AndNestedValues() throws {
+    let ts: PlatformSDK.Timestamp = 1_700_000_000_123
+    let event = ServerEvent.stateSyncThread(
+        id: "t1",
+        patch: [
+            "timestamp": ts,
+            "isUnread": true,
+            "extra": ["isSMS": true, "count": Int64(42)],
+        ]
+    )
+    let json = event.jsonObject()
+    let entries = try #require(json["entries"] as? [JSONObject])
+    let entry = try #require(entries.first)
+    #expect(entry["timestamp"] as? Int64 == ts)
+    #expect(entry["isUnread"] as? Bool == true)
+    let extra = try #require(entry["extra"] as? JSONObject)
+    #expect(extra["isSMS"] as? Bool == true)
+    #expect(extra["count"] as? Int64 == 42)
+}
