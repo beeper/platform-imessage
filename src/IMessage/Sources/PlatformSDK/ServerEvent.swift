@@ -167,7 +167,11 @@ extension ServerEvent {
 
     private func jsonObjectValue(_ value: Any) -> Any {
         switch value {
-        case is String, is Bool, is Int, is Double, is Float, is NSNull:
+        case let dictionary as JSONObject:
+            return dictionary.mapValues(jsonObjectValue)
+        case let array as JSONArray:
+            return array.map(jsonObjectValue)
+        case is String, is Bool, is any BinaryInteger, is any BinaryFloatingPoint, is NSNull:
             return value
         default:
             return String(describing: value)
