@@ -63,6 +63,12 @@ final class RunLoopConveyor<WorkItem>: Thread {
             RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 1))
         }
     }
+
+    override func cancel() {
+        super.cancel()
+        // wake the loop so it sees `isCancelled` now rather than at the next timeout
+        source.withLock { $0.signalAndWakeUpRunLoop() }
+    }
 }
 
 extension RunLoopConveyor {
@@ -117,7 +123,7 @@ private final class RunLoopSource<WorkItem> {
         signalAndWakeUpRunLoop()
     }
 
-    private func signalAndWakeUpRunLoop() {
+    func signalAndWakeUpRunLoop() {
         #if DEBUG
         log.debug("signalling run loop source")
         #endif
