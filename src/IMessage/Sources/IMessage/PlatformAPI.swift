@@ -12,54 +12,6 @@ private let loadAttachmentTimeout: TimeInterval = 60
 private let readReceiptLandTimeout: TimeInterval = 3
 private let messageDeleteLandTimeout: TimeInterval = 3
 
-private final class PlatformAPIDatabase: @unchecked Sendable {
-    private let state = Protected(State())
-
-    func withDatabase<T>(_ action: (IMDatabase) throws -> T) throws -> T {
-        try state.withLock { state in
-            try action(try ensureDatabase(&state))
-        }
-    }
-
-    func changeTopic() throws -> Topic<Void> {
-        let db = try state.withLock { state in
-            try ensureDatabase(&state)
-        }
-
-        do {
-            try db.beginListeningForChanges()
-        } catch {
-            // DatabaseTickWaits' backstop polling preserves correctness until a later call retries listener setup.
-            platformLog.error("failed to begin listening for database changes, using backstop polling until retry: \(error)")
-        }
-        return db.changes
-    }
-
-    func stopListeningAndReset() {
-        let db = state.withLock { state -> IMDatabase? in
-            let db = state.database
-            state.database = nil
-            return db
-        }
-
-        db?.stopListeningForChanges()
-    }
-
-    /// Lazily opens the process-wide database, caching it on `state`.
-    private func ensureDatabase(_ state: inout State) throws -> IMDatabase {
-        if let cached = state.database {
-            return cached
-        }
-        let db = try IMDatabase(createIndexes: true)
-        state.database = db
-        return db
-    }
-
-    private struct State {
-        var database: IMDatabase?
-    }
-}
-
 /// Process-wide PlatformAPI facade.
 ///
 /// `IMessageHost` owns singleton process state, so callers should create only one
