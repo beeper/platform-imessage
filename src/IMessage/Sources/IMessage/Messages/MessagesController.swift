@@ -908,43 +908,45 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     return
                 }
 
-                if case let .custom(emoji) = reaction, on {
+                if case let .custom(emoji) = reaction {
                     guard isSequoiaOrUp else { throw ErrorMessage("Custom emoji reactions are only supported on macOS 15 or later") }
-                    // TODO: support being able to pick a skin tone
-                    let search: CharacterPickerSearch
-                    let supportsSkinToneVariants: Bool
-                    do {
-                        search = try CharacterPickerSearch(finding: emoji)
-                        supportsSkinToneVariants = try EMFEmojiToken(character: emoji).supportsSkinToneVariants
-                    } catch {
-                        throw ReactionSearchError(emoji: emoji, underlying: error)
-                    }
-                    try await openCustomEmojiReactionPicker(messageCell: $0)
-                    let searchField: Accessibility.Element
-                    do {
-                        searchField = try await retry(withTimeout: 1.0, interval: 0.05) { () async throws in
-                            try await elements.characterPickerSearchField
+                    if on {
+                        // TODO: support being able to pick a skin tone
+                        let search: CharacterPickerSearch
+                        let supportsSkinToneVariants: Bool
+                        do {
+                            search = try CharacterPickerSearch(finding: emoji)
+                            supportsSkinToneVariants = try EMFEmojiToken(character: emoji).supportsSkinToneVariants
+                        } catch {
+                            throw ReactionSearchError(emoji: emoji, underlying: error)
                         }
-                    } catch {
-                        log.error("Emoji picker not found: \(elements.describeCharacterPickerFailure())")
-                        throw error
+                        try await openCustomEmojiReactionPicker(messageCell: $0)
+                        let searchField: Accessibility.Element
+                        do {
+                            searchField = try await retry(withTimeout: 1.0, interval: 0.05) { () async throws in
+                                try await elements.characterPickerSearchField
+                            }
+                        } catch {
+                            log.error("Emoji picker not found: \(elements.describeCharacterPickerFailure())")
+                            throw error
+                        }
+                        try searchField.value(assign: search.query)
+                        try await Task.sleep(forTimeInterval: 0.75) // wait for search
+                        // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
+                        try keyPresser.downArrow()
+                        // 6 columns in the character picker matrix
+                        let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: 6)
+                        // navigate to the emoji
+                        for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
+                        for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
+                        try await Task.sleep(forTimeInterval: 0.1) // wait for selection
+                        try keyPresser.return() // select
+                        if supportsSkinToneVariants {
+                            try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
+                            try keyPresser.return() // always select default skin tone
+                        }
+                        return
                     }
-                    try searchField.value(assign: search.query)
-                    try await Task.sleep(forTimeInterval: 0.75) // wait for search
-                    // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
-                    try keyPresser.downArrow()
-                    // 6 columns in the character picker matrix
-                    let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: 6)
-                    // navigate to the emoji
-                    for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
-                    for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
-                    try await Task.sleep(forTimeInterval: 0.1) // wait for selection
-                    try keyPresser.return() // select
-                    if supportsSkinToneVariants {
-                        try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
-                        try keyPresser.return() // always select default skin tone
-                    }
-                    return
                 }
 
                 try await openReactionPicker(messageCell: $0)
