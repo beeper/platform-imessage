@@ -33,12 +33,17 @@ public final class FSEventsWatcher {
 
         self.callback = callback
 
-        // https://www.mikeash.com/pyblog/friday-qa-2017-08-11-swiftunmanaged.html#:~:text=Asynchronous%20Multi%2DShot%20Callback
+        let callbackBox = CallbackBox()
+        let callbackInfo = Unmanaged.passRetained(callbackBox).toOpaque()
+
+        // Use a weak indirection box so FSEventStreamContext does not retain `self`
+        // (which would create a permanent retain cycle with `stream`), while still
+        // guaranteeing safe callback teardown if an event races with `deinit`.
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passRetained(self).toOpaque(),
+            info: callbackInfo,
             retain: nil,
-            release: { $0.flatMap(Unmanaged<FSEventsWatcher>.fromOpaque)?.release() },
+            release: { $0.flatMap(Unmanaged<CallbackBox>.fromOpaque)?.release() },
             copyDescription: nil,
             )
 
@@ -51,10 +56,12 @@ public final class FSEventsWatcher {
             latency,
             flags,
             ) else {
+            Unmanaged<CallbackBox>.fromOpaque(callbackInfo).release()
             throw .creatingStream
         }
 
         self.stream = stream
+        callbackBox.watcher = self
     }
 
     deinit {
@@ -178,6 +185,10 @@ public extension FSEventsWatcher {
     }
 }
 
+private final class CallbackBox {
+    weak var watcher: FSEventsWatcher?
+}
+
 private func fsEventsCallback(
     _ stream: ConstFSEventStreamRef,
     _ callbackInfo: UnsafeMutableRawPointer?,
@@ -191,7 +202,9 @@ private func fsEventsCallback(
         return
     }
 
-    let wrapper = Unmanaged<FSEventsWatcher>.fromOpaque(callbackInfo).takeUnretainedValue()
+    guard let wrapper = Unmanaged<CallbackBox>.fromOpaque(callbackInfo).takeUnretainedValue().watcher else {
+        return
+    }
 
     guard let eventsPaths = unsafeBitCast(eventsPaths, to: NSArray.self) as? [String] else {
         log.error("fsevent callback: couldn't cast event paths")
