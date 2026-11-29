@@ -11,9 +11,9 @@ type AuthApi = Pick<PlatformAPI, 'getAsset'>
 export const DATA_AUTHORIZATION_REQUIREMENT = REQUIRES_FULL_DISK_ACCESS ? 'full-disk-access' : 'messages-data'
 export const AUTHORIZATION_REQUIREMENTS = ['accessibility', 'contacts', DATA_AUTHORIZATION_REQUIREMENT] as const
 
-// `automation` is not preflight-checkable: macOS does not expose its status
-// without triggering the Apple Events prompt. It remains a valid target for
-// `authorize` and is included when running `authorize all`.
+// `automation` is not a preflight requirement: commands request it lazily when
+// they first send Apple Events. It remains a valid target for `authorize` and
+// is included when running `authorize all`.
 export const AUTHORIZATION_TARGETS = ['all', ...AUTHORIZATION_REQUIREMENTS, 'automation'] as const
 
 export type CliAuthorizationRequirement = typeof AUTHORIZATION_REQUIREMENTS[number]
@@ -96,18 +96,15 @@ async function pollForAuthorization(
   } while (true)
 }
 
-// Automation can only be verified by prompting, so its row is synthesized
-// separately from `getAuthorizationStatuses` rather than probed.
-const automationPendingStatus = () =>
-  makeStatus('automation', false, 'Not yet verified — will be requested below.')
+const AUTOMATION_SETTINGS_HINT = 'Enable Messages under your current Terminal app in System Settings > Privacy & Security > Automation.'
 
-const automationResultStatus = (ok: boolean) =>
-  makeStatus(
-    'automation',
-    ok,
-    ok ? 'Apple Events access to Messages.app is available.'
-      : 'Automation access was denied or unavailable.',
-  )
+// macOS reports "not determined" both before the first prompt and whenever
+// Messages.app is not running, so only `denied` means the prompt cannot help.
+const automationStatus = (status: NativeMacPermissionAuthStatus) => {
+  if (status === 'authorized') return makeStatus('automation', true, 'Apple Events access to Messages.app is available.')
+  if (status === 'denied') return makeStatus('automation', false, `Automation was denied. ${AUTOMATION_SETTINGS_HINT}`)
+  return makeStatus('automation', false, 'Not yet granted.')
+}
 
 async function getAuthStatus(deps: Deps, authType: NativeMacPermissionAuthType): Promise<NativeMacPermissionAuthStatus> {
   const methods = {
@@ -124,13 +121,14 @@ async function getAuthorizationStatuses(
   only?: readonly CliAuthorizationStatusKey[],
 ): Promise<CliAuthorizationStatus[]> {
   const wants = (key: CliAuthorizationStatusKey) => !only || only.includes(key)
-  const [axStatus, axTitle, contactsStatus, fullDiskAccessStatus, messagesDirOk] = await Promise.all([
+  const [axStatus, axTitle, contactsStatus, fullDiskAccessStatus, messagesDirOk, automationAuthStatus] = await Promise.all([
     wants('accessibility') ? getAuthStatus(deps, 'accessibility') : undefined,
     // A display label must not fail the permission check (e.g. an older native addon without this export).
     wants('accessibility') ? callProxied<string>(deps, 'getAccessibilityPermissionLabel').catch(() => statusTitles.accessibility) : '',
     wants('contacts') ? getAuthStatus(deps, 'contacts') : undefined,
     wants('full-disk-access') || (REQUIRES_FULL_DISK_ACCESS && wants('messages-app-setup')) ? getAuthStatus(deps, 'full-disk-access') : undefined,
     wants('messages-data') || (!REQUIRES_FULL_DISK_ACCESS && wants('messages-app-setup')) ? callProxied<boolean>(deps, 'canAccessMessagesDir') : false,
+    wants('automation') ? getAuthStatus(deps, 'automation') : undefined,
   ])
 
   const statuses: CliAuthorizationStatus[] = []
@@ -170,6 +168,8 @@ async function getAuthorizationStatuses(
     const detail = messagesDirOk ? 'The CLI can read your local Messages data.' : 'The CLI cannot read ~/Library/Messages yet.'
     statuses.push(makeStatus('messages-data', messagesDirOk, detail))
   }
+
+  if (wants('automation')) statuses.push(automationStatus(automationAuthStatus!))
 
   if (wants('messages-app-setup')) {
     const authorized = REQUIRES_FULL_DISK_ACCESS ? fullDiskAccessStatus === 'authorized' : messagesDirOk
@@ -243,19 +243,26 @@ async function authorizeMessagesData(deps: Deps) {
   }
 }
 
-async function authorizeAutomation(deps: Deps): Promise<boolean> {
-  if (await getAuthStatus(deps, 'accessibility') === 'authorized') {
-    void callProxied<void>(deps, 'confirmUNCPrompt').catch(error => {
-      console.log(`  note: Could not auto-confirm the automation prompt: ${String(error)}`)
-    })
+// Mirrors src/auth/index.tsx: once Automation is denied macOS will not prompt
+// again, so send the user to Privacy & Security → Automation instead.
+async function authorizeAutomation(deps: Deps) {
+  if (await getAuthStatus(deps, 'automation') !== 'denied') {
+    if (await getAuthStatus(deps, 'accessibility') === 'authorized') {
+      void callProxied<void>(deps, 'confirmUNCPrompt').catch(error => {
+        console.log(`  note: Could not auto-confirm the automation prompt: ${String(error)}`)
+      })
+    }
+    try {
+      await callProxied<void>(deps, 'askForAutomationAccess')
+    } catch (error) {
+      console.log(`  note: Automation prompt failed: ${String(error)}`)
+    }
   }
 
-  try {
-    await callProxied<void>(deps, 'askForAutomationAccess')
-    return true
-  } catch (error) {
-    console.log(`  note: Automation prompt failed: ${String(error)}`)
-    return false
+  if (await getAuthStatus(deps, 'automation') === 'denied') {
+    console.log(`  note: Opening System Settings. ${AUTOMATION_SETTINGS_HINT}`)
+    openSystemSecurityPrefs('Privacy_Automation')
+    await pollForAuthorization(deps, 'automation')
   }
 }
 
@@ -298,9 +305,8 @@ export async function runAuthorizationFlow(
 
   const deps = await loadDeps(api)
 
-  const fetched = await getAuthorizationStatuses(deps, printKeys.filter(k => k !== 'automation'))
-  let statuses: CliAuthorizationStatus[] = printKeys.map(k =>
-    (k === 'automation' ? automationPendingStatus() : findStatus(fetched, k)!))
+  const fetched = await getAuthorizationStatuses(deps, printKeys)
+  let statuses: CliAuthorizationStatus[] = printKeys.map(k => findStatus(fetched, k)!)
 
   console.log('Current authorization status:')
   printStatuses(statuses)
@@ -323,11 +329,12 @@ export async function runAuthorizationFlow(
     if (!updated.authorized) break
   }
 
-  if (includeAutomation) {
+  if (includeAutomation && !findStatus(statuses, 'automation')!.authorized) {
     console.log(`\nRequesting ${statusTitles.automation}...`)
-    const result = automationResultStatus(await authorizeAutomation(deps))
-    applyUpdates([result])
-    console.log(formatStatusLine(result))
+    await authorizeAutomation(deps)
+    const updates = await getAuthorizationStatuses(deps, ['automation'])
+    applyUpdates(updates)
+    console.log(formatStatusLine(updates[0]))
   }
 
   console.log('\nFinal authorization status:')

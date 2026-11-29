@@ -70,6 +70,11 @@ public enum MacPermissions {
         openSystemSecurityPrefs("Privacy_AllFiles")
     }
 
+    /// macOS won't prompt again once Automation is denied, so the user must re-enable it here.
+    public static func openAutomationSettings() {
+        openSystemSecurityPrefs("Privacy_Automation")
+    }
+
     public static func askForMessagesDirAccess() async throws {
         try await accessManager.requestAccess()
     }

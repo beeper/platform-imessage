@@ -1,12 +1,15 @@
 type Auth = typeof import('./auth')
 type AuthApi = Parameters<Auth['runAuthorizationFlow']>[1]
 
+let spawn: jest.Mock
+
 function loadAuth(requiresFullDiskAccess: boolean): Auth {
   let auth!: Auth
+  spawn = jest.fn()
   jest.isolateModules(() => {
     jest.doMock('../common-constants', () => ({ REQUIRES_FULL_DISK_ACCESS: requiresFullDiskAccess }))
-    // Requesting Accessibility opens System Settings.
-    jest.doMock('node:child_process', () => ({ spawn: jest.fn() }))
+    // Requesting Accessibility or denied Automation opens System Settings.
+    jest.doMock('node:child_process', () => ({ spawn }))
     auth = jest.requireActual<Auth>('./auth')
   })
   return auth
@@ -14,9 +17,12 @@ function loadAuth(requiresFullDiskAccess: boolean): Auth {
 
 let auth: Auth
 
-function makeAPI({ authorized = false, grantAccess = true, databaseReady = true, folderAccess = true, grantFolderAccess = true, labelUnavailable = false, accessibilityAuthorized = true } = {}) {
+type AuthStatus = 'authorized' | 'denied' | 'not determined'
+
+function makeAPI({ authorized = false, grantAccess = true, databaseReady = true, folderAccess = true, grantFolderAccess = true, labelUnavailable = false, accessibilityAuthorized = true, automation = 'authorized' as AuthStatus, grantAutomation = true } = {}) {
   let fullDiskAccess = authorized
   let messagesAccess = folderAccess
+  let automationStatus = automation
   const calls: string[] = []
   const api = {
     getAsset: async (_options: unknown, _path: string, method: string) => {
@@ -36,13 +42,19 @@ function makeAPI({ authorized = false, grantAccess = true, databaseReady = true,
           return 'null'
         case 'canAccessMessagesDir':
         case 'isMessagesAppSetup': return JSON.stringify(databaseReady && (messagesAccess || fullDiskAccess))
-        case 'askForAutomationAccess': return 'true'
+        case 'getAutomationAuthStatus': return JSON.stringify(automationStatus)
+        case 'askForAutomationAccess':
+          if (automationStatus === 'denied') throw new Error('Not authorized to send Apple events to Messages.')
+          automationStatus = grantAutomation ? 'authorized' : 'denied'
+          if (!grantAutomation) throw new Error('Not authorized to send Apple events to Messages.')
+          return 'true'
         case 'confirmUNCPrompt': return 'null'
         default: throw new Error(`Unexpected authorization method: ${method}`)
       }
     },
   } as unknown as AuthApi
-  return { api, calls }
+  const grantAutomationInSettings = () => { automationStatus = 'authorized' }
+  return { api, calls, grantAutomationInSettings }
 }
 
 beforeEach(() => {
@@ -128,6 +140,50 @@ test('macOS 27+ uses FDA authorization instead of messages-data', async () => {
     .rejects.toThrow('usage: authorize [all|accessibility|contacts|full-disk-access|automation]')
 
   expect(calls).toEqual([])
+})
+
+describe('automation', () => {
+  test('skips the prompt when Automation is already authorized', async () => {
+    const { api, calls } = makeAPI()
+
+    await auth.runAuthorizationFlow('automation', api)
+
+    expect(calls).not.toContain('askForAutomationAccess')
+    expect(spawn).not.toHaveBeenCalled()
+    expect(console.log).toHaveBeenCalledWith('  [ok] Automation - Apple Events access to Messages.app is available.')
+  })
+
+  test('prompts and re-checks when Automation is not determined', async () => {
+    const { api, calls } = makeAPI({ automation: 'not determined' })
+
+    await auth.runAuthorizationFlow('automation', api)
+
+    expect(calls.lastIndexOf('getAutomationAuthStatus')).toBeGreaterThan(calls.indexOf('askForAutomationAccess'))
+    expect(spawn).not.toHaveBeenCalled()
+    expect(console.log).toHaveBeenLastCalledWith('  [ok] Automation - Apple Events access to Messages.app is available.')
+  })
+
+  test('opens Automation settings instead of prompting when it was denied', async () => {
+    const { api, calls, grantAutomationInSettings } = makeAPI({ automation: 'denied' })
+    spawn.mockImplementation(grantAutomationInSettings)
+
+    await auth.runAuthorizationFlow('automation', api)
+
+    expect(calls).not.toContain('askForAutomationAccess')
+    expect(spawn).toHaveBeenCalledWith('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_Automation'], { stdio: 'ignore' })
+    expect(console.log).toHaveBeenLastCalledWith('  [ok] Automation - Apple Events access to Messages.app is available.')
+  })
+
+  test('opens Automation settings when the prompt is denied', async () => {
+    const { api, calls } = makeAPI({ automation: 'not determined', grantAutomation: false })
+    jest.spyOn(Date, 'now').mockReturnValueOnce(0).mockReturnValue(120_000)
+
+    await auth.runAuthorizationFlow('automation', api)
+
+    expect(calls).toContain('askForAutomationAccess')
+    expect(spawn).toHaveBeenCalledWith('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_Automation'], { stdio: 'ignore' })
+    expect(console.log).toHaveBeenLastCalledWith(expect.stringMatching(/^ {2}\[ \] Automation - Automation was denied\./))
+  })
 })
 
 describe('macOS 26 and earlier', () => {

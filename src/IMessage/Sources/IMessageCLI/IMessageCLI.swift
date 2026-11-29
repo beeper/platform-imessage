@@ -1580,9 +1580,8 @@ private func runAuthorizationFlow(target rawTarget: String?, optionalRequirement
 
     for name in names {
         if name == "automation" {
-            print("  Checking Automation - verifying Apple Events access to Messages.app.")
             let ok = await authorizeAutomation()
-            print("  \(ok ? "[ok]" : "[ ]") Automation - \(ok ? "Apple Events access to Messages.app is available." : "Automation access was denied or unavailable.")")
+            print("  \(ok ? "[ok]" : "[ ]") Automation - \(ok ? "Apple Events access to Messages.app is available." : "Automation was denied. \(automationSettingsHint)")")
             continue
         }
         guard authorizationTargets.contains(name), let req = AuthorizationRequirement(rawValue: name) else {
@@ -1608,13 +1607,27 @@ private func runAuthorizationFlow(target rawTarget: String?, optionalRequirement
     }
 }
 
+private let automationSettingsHint = "Enable Messages under your current Terminal app in System Settings > Privacy & Security > Automation."
+
+// macOS reports "not determined" both before the first prompt and whenever
+// Messages.app is not running, so only `denied` means the prompt cannot help.
 private func authorizeAutomation() async -> Bool {
-    do {
-        try await MacPermissions.askForAutomationAccess()
-        return true
-    } catch {
-        print("  note: Automation prompt failed: \(error)")
-        return false
+    let status = MacPermissions.getAuthStatus(.automation)
+    if status == .authorized { return true }
+    if status != .denied {
+        print("  Requesting Automation...")
+        do {
+            try await MacPermissions.askForAutomationAccess()
+        } catch {
+            print("  note: Automation prompt failed: \(error)")
+        }
+    }
+    let promptedStatus = MacPermissions.getAuthStatus(.automation)
+    guard promptedStatus == .denied else { return promptedStatus == .authorized }
+    print("  note: Opening System Settings. \(automationSettingsHint)")
+    await MainActor.run { MacPermissions.openAutomationSettings() }
+    return await pollAuthorization(timeout: 120) {
+        MacPermissions.getAuthStatus(.automation) == .authorized
     }
 }
 
