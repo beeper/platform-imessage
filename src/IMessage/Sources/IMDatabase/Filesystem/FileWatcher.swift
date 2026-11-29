@@ -42,6 +42,7 @@ public extension FileWatcher {
 
             source.cancel()
             self.source = nil
+            self.fd = nil
         }
     }
 
@@ -76,12 +77,8 @@ extension FileWatcher {
             callback(self, source.data)
         }
 
-        source.setCancelHandler { [weak self] in
-            guard let self else {
-                log.warning("cancel: no self?")
-                return
-            }
-
+        let name = self.name
+        source.setCancelHandler {
             do {
                 try fd.close()
             } catch {
@@ -136,7 +133,7 @@ private struct FileDescriptor {
 
     init(path: String, flags: Int32) throws(FileWatcher.Error) {
         let fd = Darwin.open(path, flags)
-        guard fd > 0 else {
+        guard fd >= 0 else {
             throw .open(errno: errno)
         }
         self.guts = fd
