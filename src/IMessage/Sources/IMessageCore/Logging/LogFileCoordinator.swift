@@ -1,5 +1,4 @@
 import Foundation
-import ExceptionCatcher
 
 /// Coordinates writes to a log file to prevent racing.
 // TODO(skip): kabir says: a channel-style AsyncSequence could be faster
@@ -18,41 +17,42 @@ public actor LogFileCoordinator {
     public init(url: URL) throws {
         handle = try Self.handleFor(url)
         fileURL = url
-
-        handle.seekToEndOfFile()
     }
 
     private static func handleFor(_ url: URL) throws -> FileHandle {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
+        let handle: FileHandle
         do {
-            return try FileHandle(forUpdating: url)
+            handle = try FileHandle(forUpdating: url)
         } catch {
             // try creating the file first
             try? "".write(to: url, atomically: false, encoding: .utf8)
-            return try FileHandle(forUpdating: url)
+            handle = try FileHandle(forUpdating: url)
         }
+        try handle.seekToEnd()
+        return handle
     }
 
     func reviveFileHandle() throws {
         Log.emitToConsole("imsg: reviving file handle")
-        handle = try Self.handleFor(fileURL)
+        let newHandle = try Self.handleFor(fileURL)
+        try? handle.close()
+        handle = newHandle
+    }
+
+    private func writeLine(_ line: String) throws {
+        try handle.write(contentsOf: Data("\(line)\n".utf8))
     }
 
     public func emit(line: String) {
-        let write = { [handle] in
-            try ExceptionCatcher.catch {
-                handle.write(Data("\(line)\n".utf8))
-            }
-        }
-
         do {
-            try write()
+            try writeLine(line)
         } catch {
             do {
                 try reviveFileHandle()
-                try write()
+                try writeLine(line)
             } catch {
                 Log.emitToConsole("imsg: couldn't revive log file handle and retry write: \(error)")
             }
@@ -60,7 +60,7 @@ public actor LogFileCoordinator {
 
         // wait until twice the file size limit so we aren't constantly trimming
         // after every message
-        if handle.offsetInFile > Self.fileSizeLimit * 2 {
+        if let offset = try? handle.offset(), offset > Self.fileSizeLimit * 2 {
             try? tryTrimming(approximatelyPreservingBytesAtEnd: Self.fileSizeLimit)
         }
     }
