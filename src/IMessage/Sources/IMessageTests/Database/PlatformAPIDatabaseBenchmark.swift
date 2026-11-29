@@ -8,9 +8,9 @@ import Testing
 /// Mirrors the single-connection `Protected` lock baseline for before/after comparisons.
 private final class SingleConnectionDatabaseBaseline: @unchecked Sendable {
     private let state = Protected<IMDatabase?>(nil)
-    private let makeDatabase: @Sendable (Bool) throws -> IMDatabase
+    private let makeDatabase: PlatformAPIDatabase.DatabaseFactory
 
-    init(makeDatabase: @escaping @Sendable (Bool) throws -> IMDatabase) {
+    init(makeDatabase: @escaping PlatformAPIDatabase.DatabaseFactory) {
         self.makeDatabase = makeDatabase
     }
 
@@ -50,7 +50,7 @@ func platformAPIDatabaseBenchmark() async throws {
         SyntheticChatDatabase.messageCount - 4_000
     )
 
-    let factory: @Sendable (Bool) throws -> IMDatabase = { createIndexes in
+    let factory: PlatformAPIDatabase.DatabaseFactory = { createIndexes in
         try IMDatabase(messagesDataBaseURL: directory, createIndexes: createIndexes)
     }
     let beforeDB = SingleConnectionDatabaseBaseline(makeDatabase: factory)
@@ -69,6 +69,7 @@ func platformAPIDatabaseBenchmark() async throws {
         try await group.waitForAll()
     }
 
+    typealias WithDB = @Sendable ((IMDatabase) throws -> Void) throws -> Void
     let iterations = 5
 
     func measure(
@@ -95,7 +96,7 @@ func platformAPIDatabaseBenchmark() async throws {
     }
 
     // 1. Head-of-line blocking: 1 slow search + 3 fast UI reads launched concurrently.
-    func runHeadOfLine(_ withDB: @escaping @Sendable ((IMDatabase) throws -> Void) throws -> Void) async throws -> (Double, Double) {
+    func runHeadOfLine(_ withDB: @escaping WithDB) async throws -> (Double, Double) {
         let start = CFAbsoluteTimeGetCurrent()
         let searchStarted = Protected(false)
         let searchTask = Task.detached(priority: .userInitiated) {
@@ -132,7 +133,7 @@ func platformAPIDatabaseBenchmark() async throws {
     }
 
     // 2. 4 concurrent searchMessages calls.
-    func runParallelSearches(_ withDB: @escaping @Sendable ((IMDatabase) throws -> Void) throws -> Void) async throws -> (Double, Double) {
+    func runParallelSearches(_ withDB: @escaping WithDB) async throws -> (Double, Double) {
         let start = CFAbsoluteTimeGetCurrent()
         try await withThrowingTaskGroup(of: Void.self) { group in
             for i in 0..<4 {
@@ -151,7 +152,7 @@ func platformAPIDatabaseBenchmark() async throws {
     }
 
     // 3. 16 concurrent mixed reads (4x getThreads, 8x getMessages, 4x chatStates).
-    func runMixedBurst(_ withDB: @escaping @Sendable ((IMDatabase) throws -> Void) throws -> Void) async throws -> (Double, Double) {
+    func runMixedBurst(_ withDB: @escaping WithDB) async throws -> (Double, Double) {
         let start = CFAbsoluteTimeGetCurrent()
         try await withThrowingTaskGroup(of: Void.self) { group in
             for i in 0..<16 {

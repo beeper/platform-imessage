@@ -43,61 +43,44 @@ final class PlatformAPIDatabase: @unchecked Sendable {
     }
 
     func stopListeningAndReset() {
-        condition.lock()
-        state.generation &+= 1
-        state.indexesEnsured = false
-        let idle = state.idle
-        state.idle.removeAll()
-        let watcher = state.watcherDatabase
-        state.watcherDatabase = nil
-        condition.broadcast()
-        condition.unlock()
+        // Returning the dropped connections releases them after the lock is released.
+        let (_, watcher) = locked { () -> ([IMDatabase], IMDatabase?) in
+            state.generation &+= 1
+            if state.indexState == .ready {
+                state.indexState = .needed
+            }
+            let dropped = (state.idle, state.watcherDatabase)
+            state.idle = []
+            state.watcherDatabase = nil
+            condition.broadcast()
+            return dropped
+        }
 
         watcher?.stopListeningForChanges()
-        _ = idle
     }
 
     private func checkout() throws -> (IMDatabase, UInt64) {
         condition.lock()
         while true {
+            let generation = state.generation
             if let db = state.idle.popLast() {
                 state.checkedOut += 1
-                let generation = state.generation
                 condition.unlock()
                 return (db, generation)
             }
 
-            if state.checkedOut < maxConnections, !state.creatingIndexes {
-                let shouldCreateIndexes = !state.indexesEnsured
-                if shouldCreateIndexes {
-                    state.creatingIndexes = true
-                }
+            if state.checkedOut < maxConnections, state.indexState != .creating {
                 state.checkedOut += 1
-                let generation = state.generation
+                let createIndexes = claimIndexCreation()
                 condition.unlock()
 
                 do {
-                    let db = try makeDatabase(shouldCreateIndexes)
-                    if shouldCreateIndexes {
-                        condition.lock()
-                        if state.generation == generation {
-                            state.indexesEnsured = true
-                        }
-                        state.creatingIndexes = false
-                        condition.broadcast()
-                        condition.unlock()
-                    }
-                    return (db, generation)
+                    return (try openConnection(createIndexes: createIndexes, generation: generation), generation)
                 } catch {
-                    condition.lock()
-                    state.checkedOut -= 1
-                    if shouldCreateIndexes {
-                        state.creatingIndexes = false
+                    locked {
+                        state.checkedOut -= 1
                         condition.broadcast()
-                    } else {
-                        condition.signal()
                     }
-                    condition.unlock()
                     throw error
                 }
             }
@@ -107,17 +90,13 @@ final class PlatformAPIDatabase: @unchecked Sendable {
     }
 
     private func checkin(_ db: IMDatabase, generation: UInt64) {
-        var discarded: IMDatabase?
-        condition.lock()
-        state.checkedOut -= 1
-        if state.generation == generation, state.idle.count < maxConnections {
-            state.idle.append(db)
-        } else {
-            discarded = db
+        locked {
+            state.checkedOut -= 1
+            if state.generation == generation {
+                state.idle.append(db)
+            }
+            condition.broadcast()
         }
-        condition.signal()
-        condition.unlock()
-        _ = discarded
     }
 
     private func ensureWatcherDatabase() throws -> IMDatabase {
@@ -128,57 +107,69 @@ final class PlatformAPIDatabase: @unchecked Sendable {
                 return watcher
             }
 
-            if !state.creatingWatcher, !state.creatingIndexes {
-                let shouldCreateIndexes = !state.indexesEnsured
-                if shouldCreateIndexes {
-                    state.creatingIndexes = true
-                }
+            if !state.creatingWatcher, state.indexState != .creating {
                 state.creatingWatcher = true
+                let createIndexes = claimIndexCreation()
                 let generation = state.generation
                 condition.unlock()
 
-                do {
-                    let db = try makeDatabase(shouldCreateIndexes)
-                    var discarded: IMDatabase?
-                    condition.lock()
-                    if state.generation == generation {
-                        if shouldCreateIndexes {
-                            state.indexesEnsured = true
-                        }
-                        state.watcherDatabase = db
-                    } else {
-                        discarded = db
+                defer {
+                    locked {
+                        state.creatingWatcher = false
+                        condition.broadcast()
                     }
-                    state.creatingWatcher = false
-                    if shouldCreateIndexes {
-                        state.creatingIndexes = false
-                    }
-                    condition.broadcast()
-                    condition.unlock()
-                    discarded?.stopListeningForChanges()
-                    return db
-                } catch {
-                    condition.lock()
-                    state.creatingWatcher = false
-                    if shouldCreateIndexes {
-                        state.creatingIndexes = false
-                    }
-                    condition.broadcast()
-                    condition.unlock()
-                    throw error
                 }
+                let db = try openConnection(createIndexes: createIndexes, generation: generation)
+                locked {
+                    if state.generation == generation {
+                        state.watcherDatabase = db
+                    }
+                }
+                return db
             }
 
             condition.wait()
         }
     }
 
+    /// Must be called with the lock held. Returns whether the caller should create indexes.
+    private func claimIndexCreation() -> Bool {
+        guard state.indexState == .needed else { return false }
+        state.indexState = .creating
+        return true
+    }
+
+    /// Opens a connection outside the lock, finishing the index-creation claim if the caller holds it.
+    private func openConnection(createIndexes: Bool, generation: UInt64) throws -> IMDatabase {
+        guard createIndexes else { return try makeDatabase(false) }
+
+        var succeeded = false
+        defer {
+            locked {
+                state.indexState = succeeded && state.generation == generation ? .ready : .needed
+                condition.broadcast()
+            }
+        }
+        let db = try makeDatabase(true)
+        succeeded = true
+        return db
+    }
+
+    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+        condition.lock()
+        defer { condition.unlock() }
+        return try body()
+    }
+
+    private enum IndexState {
+        case needed, creating, ready
+    }
+
     private struct State {
         var idle: [IMDatabase] = []
         var checkedOut = 0
         var watcherDatabase: IMDatabase?
-        var indexesEnsured = false
-        var creatingIndexes = false
+        var indexState = IndexState.needed
         var creatingWatcher = false
         var generation: UInt64 = 0
     }
