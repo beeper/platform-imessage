@@ -43,3 +43,16 @@ import Testing
         try #expect(row[0].expect(Int64.self) == Int64.max - 1)
     }
 }
+
+@Test func optionalColumnConversions() throws {
+    let database = try Database(connecting: ":memory:", flags: .readWrite)
+    let statement = try Statement.prepare(escapedSQL: "SELECT 42, '123', NULL", for: database)
+    try statement.stepUntilDone { row in
+        try #expect(row[0].optionalConverting(String.self) == "42")
+        try #expect(row[1].optionalConverting(Int64.self) == 123)
+        try #expect(row[2].optionalConverting(Int64.self) == nil)
+        #expect(throws: Column.Error.self) { try row[0].optional(String.self) }
+        try #expect(row[0].optional(Int64.self) == 42)
+        try #expect(row[2].optional(Int64.self) == nil)
+    }
+}

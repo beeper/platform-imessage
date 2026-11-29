@@ -59,14 +59,12 @@ public extension Column {
     /// Requests the value of this column, converting to the requested type. `nil` is returned if the value is `NULL`.
     consuming func optionalConverting<Value: ColumnValue>(_: Value.Type, _ file: StaticString = #fileID, line: Int = #line) throws(Column.Error) -> Value? {
         guard type != .null else { return nil }
-        try _expectSpecific(Value.preferredDataType, sourceLocation: SourceLocation(in: file, line: line))
-        return try Value.readNonNullConverting(from: statement.handle, at: index)
+        return try expectConverting(Value.self, file, line: line)
     }
 
     /// Requests the value of this column, expecting it to be a specific type. `nil` is returned if the value is `NULL`.
     consuming func optional<Value: ColumnValue>(_: Value.Type, _ file: StaticString = #fileID, line: Int = #line) throws(Column.Error) -> Value? {
         guard type != .null else { return nil }
-        try _expectNonNull(preferring: Value.preferredDataType, sourceLocation: SourceLocation(in: file, line: line))
-        return try Value.readNonNullConverting(from: statement.handle, at: index)
+        return try expect(Value.self, file, line: line)
     }
 }
