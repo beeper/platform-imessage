@@ -76,7 +76,7 @@ public extension IMDatabase {
         }
 
         let parts = message.parts
-        guard let targetPartOffset = parts.firstIndex(of: target) else {
+        guard parts.contains(target) else {
             // misuse of this API
             log.error("parent message of target part does not contain the target part in question")
             return nil
@@ -96,7 +96,7 @@ public extension IMDatabase {
             }
             let direction = scanningUpwards ? "<up>" : "<down>"
             let targetRelativeOffset =
-                targetPartOffset + (firstSelectable.offset + 1) * (scanningUpwards ? -1 : 1)
+                (firstSelectable.offset + 1) * (scanningUpwards ? -1 : 1)
             #if DEBUG
             log.debug(
                 """
