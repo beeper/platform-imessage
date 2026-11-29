@@ -8,13 +8,16 @@ func unarchiveKeyedPayload(_ plist: Any) -> Any? {
           let root = archive.dictionary("$top")?["root"] else {
         return nil
     }
-    return KeyedPayloadUnarchiver(objects: objects).unarchive(root)
+    var unarchiver = KeyedPayloadUnarchiver(objects: objects)
+    return unarchiver.unarchive(root)
 }
 
 private struct KeyedPayloadUnarchiver {
     let objects: [Any]
+    private var visiting = Set<Int>()
+    private var cache: [Int: Any?] = [:]
 
-    func unarchive(_ value: Any) -> Any? {
+    mutating func unarchive(_ value: Any) -> Any? {
         if let uid = keyedArchiveUID(value) {
             return unarchiveObject(at: uid)
         }
@@ -25,20 +28,30 @@ private struct KeyedPayloadUnarchiver {
         case let dictionary as JSONObject:
             return unarchive(dictionary)
         case let array as JSONArray:
-            return array.compactMap(unarchive)
+            return array.compactMap { unarchive($0) }
         default:
             return value
         }
     }
 
-    private func unarchiveObject(at index: Int) -> Any? {
+    private mutating func unarchiveObject(at index: Int) -> Any? {
         guard objects.indices.contains(index) else {
             return nil
         }
-        return unarchive(objects[index])
+        if let cached = cache[index] {
+            return cached
+        }
+        guard visiting.insert(index).inserted else {
+            return nil
+        }
+        defer { visiting.remove(index) }
+
+        let result = unarchive(objects[index])
+        cache[index] = result
+        return result
     }
 
-    private func unarchive(_ dictionary: JSONObject) -> JSONObject {
+    private mutating func unarchive(_ dictionary: JSONObject) -> JSONObject {
         var result = JSONObject()
         for (key, child) in dictionary {
             if key == "$classes", let classes = child as? [Any] {
@@ -66,16 +79,25 @@ private struct KeyedPayloadUnarchiver {
 
 private let keyedArchiveUIDRegex = try! NSRegularExpression(pattern: #"\{value = (\d+)\}"#)
 
+/// `CFKeyedArchiverUID` has no public type-ID getter, so read it off the root UID of a real archive.
+private let keyedArchiveUIDTypeID: CFTypeID? = {
+    guard let data = try? NSKeyedArchiver.archivedData(withRootObject: NSNull(), requiringSecureCoding: false),
+          let archive = try? PropertyListSerialization.propertyList(from: data, format: nil) as? JSONObject,
+          let root = archive.dictionary("$top")?["root"] else {
+        return nil
+    }
+    return CFGetTypeID(root as AnyObject)
+}()
+
 func keyedArchiveUID(_ value: Any) -> Int? {
     if let dictionary = value as? JSONObject, dictionary.count == 1 {
         return dictionary.int("CF$UID")
     }
-    if value is JSONObject || value is JSONArray || value is NSDictionary || value is NSArray {
+    guard let keyedArchiveUIDTypeID, CFGetTypeID(value as AnyObject) == keyedArchiveUIDTypeID else {
         return nil
     }
     let description = String(describing: value)
-    guard description.contains("CFKeyedArchiverUID"),
-          let match = description.firstMatch(against: keyedArchiveUIDRegex),
+    guard let match = description.firstMatch(against: keyedArchiveUIDRegex),
           let uid = Int(match[1]) else {
         return nil
     }
