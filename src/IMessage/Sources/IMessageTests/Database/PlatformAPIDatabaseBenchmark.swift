@@ -37,7 +37,15 @@ private final class SingleConnectionDatabaseBaseline: @unchecked Sendable {
 func platformAPIDatabaseBenchmark() async throws {
     let variant = SyntheticChatDatabase.Variant(schema: ChatDatabaseSchema.newest, unread: .heavy)
     let synthetic = try SyntheticChatDatabase.shared(variant)
-    let directory = synthetic.imDatabase.messagesDataDirectory
+    // Work on a private copy: the shared fixture is also read by QueryCostTests.
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("imessage-pool-benchmark-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.copyItem(
+        at: synthetic.imDatabase.messagesDataDirectory.appendingPathComponent("chat.db"),
+        to: directory.appendingPathComponent("chat.db")
+    )
 
     // Enable WAL mode to match real ~/Library/Messages/chat.db.
     let rw = try Database(connecting: directory.appendingPathComponent("chat.db").path, flags: .readWrite)

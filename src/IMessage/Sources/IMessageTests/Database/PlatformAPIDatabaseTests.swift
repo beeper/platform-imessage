@@ -24,14 +24,14 @@ import Testing
     let results = try await withThrowingTaskGroup(of: Int.self) { group in
         for _ in 0..<targetConcurrency {
             group.addTask {
-                try await Task.detached(priority: .userInitiated) {
+                try await onDedicatedThread {
                     try pool.withDatabase { db in
                         barrier.lock()
                         arrived += 1
                         if arrived == targetConcurrency {
                             barrier.broadcast()
                         } else {
-                            let deadline = Date().addingTimeInterval(2.0)
+                            let deadline = Date().addingTimeInterval(10.0)
                             while arrived < targetConcurrency, Date() < deadline {
                                 barrier.wait(until: deadline)
                             }
@@ -44,7 +44,7 @@ import Testing
                         }
                         return try db.searchMessages(query: "hello parallel").count
                     }
-                }.value
+                }
             }
         }
 
@@ -111,11 +111,11 @@ import Testing
     let fixture = try ChatDatabaseFixture()
     defer { fixture.cleanup() }
 
-    let attempts = Protected(0)
+    let createdFlags = Protected<[Bool]>([])
     let pool = PlatformAPIDatabase(maxConnections: 1) { createIndexes in
-        let attempt = attempts.withLock { count -> Int in
-            count += 1
-            return count
+        let attempt = createdFlags.withLock { flags -> Int in
+            flags.append(createIndexes)
+            return flags.count
         }
         if attempt == 1 {
             throw ErrorMessage("transient open failure")
@@ -131,7 +131,41 @@ import Testing
         try db.chat(withGUID: fixture.chatGUID) != nil
     }
     #expect(found)
-    #expect(attempts.read() == 2)
+    // The failed index-creating open must hand index creation to the next open.
+    #expect(createdFlags.read() == [true, true])
+}
+
+@Test func platformAPIDatabaseResetDuringIndexCreationRetriesIndexes() async throws {
+    let fixture = try ChatDatabaseFixture()
+    defer { fixture.cleanup() }
+
+    let createdFlags = Protected<[Bool]>([])
+    let entered = Protected(false)
+    let release = DispatchSemaphore(value: 0)
+    let pool = PlatformAPIDatabase(maxConnections: 2) { createIndexes in
+        let isFirst = createdFlags.withLock { flags -> Bool in
+            flags.append(createIndexes)
+            return flags.count == 1
+        }
+        if isFirst {
+            entered.withLock { $0 = true }
+            release.wait()
+        }
+        return try IMDatabase(messagesDataBaseURL: fixture.directory, createIndexes: createIndexes)
+    }
+
+    let inFlight = Task {
+        try await onDedicatedThread { try pool.withDatabase { _ in } }
+    }
+
+    #expect(await eventually { entered.read() })
+    pool.stopListeningAndReset()
+    release.signal()
+    try await inFlight.value
+
+    // Indexes created for the dropped generation don't count; the next open creates them again.
+    try pool.withDatabase { _ in }
+    #expect(createdFlags.read() == [true, true])
 }
 
 @Test func platformAPIDatabaseResetDiscardsInFlightAndReensuresIndexes() async throws {
@@ -198,4 +232,11 @@ private final class WeakIMDatabaseBox: @unchecked Sendable {
     pool.stopListeningAndReset()
     let topic3 = try pool.changeTopic()
     #expect(topic3 !== topic1)
+}
+
+/// Runs blocking work on its own thread, so barriers and semaphores never starve Swift's cooperative pool.
+private func onDedicatedThread<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        Thread { continuation.resume(with: Result { try body() }) }.start()
+    }
 }
