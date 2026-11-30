@@ -3,7 +3,7 @@ import path from 'path'
 import { setTimeout as sleep } from 'timers/promises'
 import { PlatformAPI, ServerEventType, OnServerEventCallback, Paginated, Thread, LoginResult, Message, CurrentUser, MessageContent, PaginationArg, ActivityType, User, texts, ServerEvent, MessageSendOptions, PhoneNumber, GetAssetOptions, SerializedSession, ThreadFolderName, SearchMessageOptions, ThreadID, MessageID, ClientContext, PaginatedWithCursors, ThreadReminder, Awaitable, ReAuthError } from '@textshq/platform-sdk'
 
-import { ArchiveAllState, BeeperAttachment, BeeperThread, TranscriptionResult } from './desktop-types'
+import { BeeperAttachment, BeeperThread, TranscriptionResult } from './desktop-types'
 import { APP_BUNDLE_ID } from './constants'
 import { IS_BIG_SUR_OR_UP, MIN_MACOS_VERSION_ERROR, REQUIRES_FULL_DISK_ACCESS } from './common-constants'
 import { csrStatus } from './csr'
@@ -24,21 +24,14 @@ const ensureFullDiskAccess = () => {
   }
 }
 
-const isArchived = (thread: BeeperThread, { archivedOn, type }: ArchiveAllState) => {
-  if (thread.isPinned) return false
-  const extra = thread.extra ?? {}
-  if (extra.isArchivedUpToOrder) {
-    const unreadCountingOrders = thread.messages.items
-      .filter(message => message.extra?.countsAsUnread === true && message.sortKey !== 0)
-      .map(message => Number(message.sortKey))
-    const latestOrder = Math.max(extra.lastNotifiableMessageHsOrder ?? 0, ...unreadCountingOrders)
-    return extra.isArchivedUpToOrder >= (latestOrder || Number.MIN_SAFE_INTEGER)
-  }
-  const isUnread = thread.isMarkedUnread || (thread.unreadCount ?? 0) > 0
-  return archivedOn !== undefined
-    && extra.isArchivedUpto === undefined && extra.isArchivedUpToOrder === undefined
-    && thread.timestamp != null && +thread.timestamp <= archivedOn
-    && (type === 'all' || (type === 'read' && !isUnread))
+const isArchived = (thread: BeeperThread) => {
+  const archivedUpToOrder = thread.extra?.isArchivedUpToOrder
+  if (thread.isPinned || !archivedUpToOrder) return false
+  const unreadCountingOrders = thread.messages.items
+    .filter(message => message.extra?.countsAsUnread === true && message.sortKey !== 0)
+    .map(message => Number(message.sortKey))
+  const latestOrder = Math.max(thread.extra?.lastNotifiableMessageHsOrder ?? 0, ...unreadCountingOrders)
+  return archivedUpToOrder >= (latestOrder || Number.MIN_SAFE_INTEGER)
 }
 
 export default class AppleiMessage implements PlatformAPI {
@@ -253,14 +246,14 @@ export default class AppleiMessage implements PlatformAPI {
     }
   }
 
-  getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg, excludeArchived?: ArchiveAllState): Promise<PaginatedWithCursors<Thread>> => {
+  getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg, excludeArchived?: boolean): Promise<PaginatedWithCursors<Thread>> => {
     texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
     if (texts.isLoggingEnabled) console.time('imsg getThreads')
     let page = await this.getThreadsPage(folderName, pagination)
     if (folderName === 'normal' && !pagination?.cursor) {
       await this.startEventWatchingAfterInitialThreads()
     }
-    const listed = (threads: Thread[]) => (excludeArchived ? threads.filter(thread => !isArchived(thread as BeeperThread, excludeArchived)) : threads)
+    const listed = (threads: Thread[]) => (excludeArchived ? threads.filter(thread => !isArchived(thread as BeeperThread)) : threads)
     const items = listed(page.items)
     const pageSize = page.items.length
     while (excludeArchived && pagination?.direction !== 'after' && items.length < pageSize && page.hasMore && page.oldestCursor) {
