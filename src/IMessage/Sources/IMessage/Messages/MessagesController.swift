@@ -862,23 +862,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             if messageCell.axOffset == 0 {
                 targetCell = selected
             } else {
-                let containerCell = try selected.parent()
-                let containerFrame = try containerCell.frame()
-                let containerCells = try MessagesAppElements.messageContainerCells(
-                    in: transcript
-                )
-
-                guard let idx: Int = containerCells.firstIndex(where: { (try? $0.frame()) == containerFrame }) else {
-                    throw ErrorMessage("Could not find target message cell")
-                }
-
-                let targetIndex: Int = (idx - messageCell.axOffset)
-
-                guard targetIndex >= 0, targetIndex < containerCells.count else {
-                    throw ErrorMessage("Desired index \(targetIndex) is out of bounds (array count: \(containerCells.count))")
-                }
-
-                targetCell = try containerCells[targetIndex].children[0]
+                targetCell = try MessagesAppElements.messageCell(atOffset: messageCell.axOffset, from: selected, in: transcript)
             }
 
             if let cellRole = messageCell.cellRole, let role = try? targetCell.role() {
@@ -1325,7 +1309,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
     @discardableResult
     private func closeReplyTranscriptView() async throws -> Bool {
-        guard let rtv = try? await elements.replyTranscriptView else { return false }
+        guard let rtv = await elements.openReplyTranscriptView else { return false }
         log.debug("calling replyTranscriptView.cancel()")
         try rtv.cancel()
         return true

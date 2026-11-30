@@ -146,6 +146,48 @@ final class MessagesAppElements {
         return try transcriptView.children().filter { (try? Self.isMessageContainerCell($0)) ?? false }
     }
 
+    /// The message cell `offset` message containers before the one holding `selected` (after it, when
+    /// negative), counting containers as `messageContainerCells` does. That filter reads every described
+    /// cell's actions, which Messages is slow to build (~5 ms each); this reads them only for the cells it
+    /// steps over, and batches each cell's description, children, and frame into one call.
+    static func messageCell(
+        atOffset offset: Int,
+        from selected: Accessibility.Element,
+        in transcriptView: Accessibility.Element
+    ) throws -> Accessibility.Element {
+        let containerFrame = try selected.parent().frame()
+        let described = try transcriptView.children().compactMap { cell -> DescribedCell? in
+            guard let (description, children, frame) = try? cell.fetchOptional(\.localizedDescription, \.children, \.frame),
+                  let description, !description.isEmpty
+            else { return nil }
+            // the batch can drop attributes the single-attribute reads still answer
+            return DescribedCell(firstChild: children?.first ?? (try? cell.children[0]), frame: frame ?? (try? cell.frame()))
+        }
+        guard var index = described.firstIndex(where: { $0.frame == containerFrame && $0.isContainer }) else {
+            throw ErrorMessage("Could not find target message cell")
+        }
+        let step = offset > 0 ? -1 : 1
+        var remaining = abs(offset)
+        while remaining > 0 {
+            index += step
+            guard described.indices.contains(index) else {
+                throw ErrorMessage("Desired offset \(offset) is out of bounds")
+            }
+            if described[index].isContainer { remaining -= 1 }
+        }
+        return try described[index].firstChild.orThrow(ErrorMessage("Target message cell has no children"))
+    }
+
+    private struct DescribedCell {
+        let firstChild: Accessibility.Element?
+        let frame: CGRect?
+
+        var isContainer: Bool {
+            guard let firstChild else { return false }
+            return (try? firstChild.supportedActions().contains(where: MessagesAppElements.isReactAction)) ?? false
+        }
+    }
+
     static func firstMessageCell(in transcriptView: Accessibility.Element) throws -> Accessibility.Element? {
         try transcriptView.children().first { (try? Self.isMessageContainerCell($0)) ?? false }?.children[0]
         // try messageContainerCells(in: transcriptView).first?.children[0]
@@ -270,7 +312,20 @@ final class MessagesAppElements {
         // note: doing these are unreliable
         // 1. detecting presence of AXSplitter
         // 2. using getConversationList with useFastPath=true
-        Self.getConversationList(window: window, useFastPath: false) != nil || Self.getCKConversationListCollectionView(window: window) != nil
+        // A ConversationList in the window's sections only counts when the list is inside this window (a
+        // non-main window's sections can point at the main window's list); otherwise search the tree.
+        Self.sectionConversationList(inside: window) != nil
+            || Self.getConversationList(window: window, useFastPath: false) != nil
+            || Self.getCKConversationListCollectionView(window: window) != nil
+    }
+
+    /// The window's ConversationList section, if it's in that window. ~3 ms, vs ~9 ms for the tree search.
+    static func sectionConversationList(inside window: Accessibility.Element) -> Accessibility.Element? {
+        guard let list = try? getSectionObjects(window: window).first(where: { (try? $0.identifier()) == "ConversationList" }),
+              let listWindow = try? list.attribute(Accessibility.Names.AttributeName<Accessibility.Element>(kAXWindowAttribute))(),
+              listWindow == window
+        else { return nil }
+        return list
     }
 
     func getMainWindow() -> Accessibility.Element? { // takes ~24ms
@@ -468,6 +523,33 @@ final class MessagesAppElements {
     var transcriptView: Accessibility.Element {
         get async throws {
             try await getTranscriptView(replyTranscript: false)
+        }
+    }
+
+    /// `replyTranscriptView` if the reply overlay is open, else nil. One pass over the window's sections
+    /// returns the reply transcript when it's there, as `replyTranscriptView`'s first step would, or nil when
+    /// the body field shows a compose placeholder, which means the overlay is closed (as
+    /// `closeReplyTranscriptViewAndWait` assumes). Only when neither is conclusive does it fall back to
+    /// `replyTranscriptView`, whose whole-tree search costs ~30 ms when there's nothing to find.
+    var openReplyTranscriptView: Accessibility.Element? {
+        get async {
+            guard let window = try? await mainWindow, let sections = try? Self.getSectionObjects(window: window) else {
+                return try? await replyTranscriptView
+            }
+            var composePlaceholderShown = false
+            for section in sections {
+                switch try? section.identifier() {
+                case "TranscriptCollectionView":
+                    if (try? section.localizedDescription()) == LocalizedStrings.replyTranscript { return section }
+                case "messageBodyField":
+                    if let placeholder = try? section.placeholderValue() {
+                        composePlaceholderShown = LocalizedStrings.composePlaceholders.contains(placeholder)
+                    }
+                default:
+                    break
+                }
+            }
+            return composePlaceholderShown ? nil : try? await replyTranscriptView
         }
     }
 

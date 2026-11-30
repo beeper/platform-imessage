@@ -384,6 +384,13 @@ private struct AXBench {
             .init(name: "thread/allWindows") { .elements(elements.allWindows) },
             .init(name: "thread/getMainWindow (uncached)") { .element(elements.getMainWindow()) },
             .init(name: "thread/isMainWindow") { .text("\(elements.isMainWindow(window: window))") },
+            // ax-bench:new-api-begin
+            .init(name: "check/isMainWindow sections path finds the tree's list") {
+                let fast = MessagesAppElements.sectionConversationList(inside: window)
+                let tree = MessagesAppElements.getConversationList(window: window, useFastPath: false)
+                return .text(fast != nil && fast == tree ? "same" : "DIFFERENT (sections=\(fast != nil), tree=\(tree != nil))")
+            },
+            // ax-bench:new-api-end
             .init(name: "thread/main window isFrameValid") { .text("\(window.isFrameValid)") },
             .init(name: "thread/main window title") { _ = try window.title(); return .text("read") },
             .init(name: "thread/focusedElement") { .element(try elements.app.focusedElement()) },
@@ -422,6 +429,16 @@ private struct AXBench {
             // Transcript
             .init(name: "thread/transcriptView") { .element(try await elements.transcriptView) },
             .init(name: "thread/replyTranscriptView (if present)", optional: true) { .element(try await elements.replyTranscriptView) },
+            .init(name: "thread/closeReplyTranscriptView check (closed)", optional: true) {
+                .element(await elements.openReplyTranscriptView)
+            },
+            // ax-bench:new-api-begin
+            .init(name: "check/openReplyTranscriptView agrees (closed)") {
+                let fast = await elements.openReplyTranscriptView
+                let full = try? await elements.replyTranscriptView
+                return .text(fast == full ? "same" : "DIFFERENT (fast=\(fast != nil), full=\(full != nil))")
+            },
+            // ax-bench:new-api-end
             .init(name: "thread/messageBodyField (sections)") { .element(try await elements.messageBodyField) },
             .init(name: "thread/messageBodyField (tree search)") {
                 .element(window.recursivelyFindChild(withID: "messageBodyField"))
@@ -512,13 +529,22 @@ private struct AXBench {
                 .elements(try MessagesAppElements.messageContainerCells(in: transcript))
             },
             // withMessageCell's axOffset != 0 path: locate the selected container among all of them by frame.
-            .init(name: "message/axOffset container lookup") {
-                let containerFrame = try selected.parent().frame()
-                let cells = try MessagesAppElements.messageContainerCells(in: transcript)
-                let index = try cells.firstIndex { (try? $0.frame()) == containerFrame }
-                    .orThrow(ErrorMessage("selected container not among container cells"))
-                return .text("found at \(index) of \(cells.count)")
+            .init(name: "message/axOffset 1 target cell") {
+                .element(try MessagesAppElements.messageCell(atOffset: 1, from: selected, in: transcript))
             },
+            // ax-bench:new-api-begin
+            .init(name: "check/axOffset walk agrees with full scan") {
+                // Every offset that the full scan can resolve, in both directions, plus one past each end.
+                let cells = try MessagesAppElements.messageContainerCells(in: transcript)
+                var mismatches: [Int] = []
+                for offset in -cells.count...cells.count where offset != 0 {
+                    let walk = try? MessagesAppElements.messageCell(atOffset: offset, from: selected, in: transcript)
+                    let scan = try? axBenchOffsetFullScan(offset, from: selected, in: transcript)
+                    if walk != scan { mismatches.append(offset) }
+                }
+                return .text(mismatches.isEmpty ? "same for offsets ±\(cells.count)" : "DIFFERENT at offsets \(mismatches)")
+            },
+            // ax-bench:new-api-end
         ]
     }
 
@@ -526,6 +552,14 @@ private struct AXBench {
     private func replyProbes(elements: MessagesAppElements, reply: Accessibility.Element) -> [AXBenchProbe] {
         [
             .init(name: "reply/replyTranscriptView") { .element(try await elements.replyTranscriptView) },
+            .init(name: "reply/closeReplyTranscriptView check (open)") { .element(await elements.openReplyTranscriptView) },
+            // ax-bench:new-api-begin
+            .init(name: "check/openReplyTranscriptView agrees (open)") {
+                let fast = await elements.openReplyTranscriptView
+                let full = try? await elements.replyTranscriptView
+                return .text(fast != nil && fast == full ? "same" : "DIFFERENT (fast=\(fast != nil), full=\(full != nil))")
+            },
+            // ax-bench:new-api-end
             .init(name: "reply/transcriptView (if present)", optional: true) { .element(try await elements.transcriptView) },
             .init(name: "reply/firstMessageCell") { .element(try MessagesAppElements.firstMessageCell(in: reply)) },
             .init(name: "reply/customActionNames") { .text("cells=\(MessagesAppElements.customActionNames(in: reply).count)") },
@@ -641,4 +675,23 @@ private func axBenchRawCount(_ element: Accessibility.Element, _ attribute: Stri
     var value: AnyObject?
     guard AXUIElementCopyAttributeValue(element.raw, attribute as CFString, &value) == .success, let value else { return "error" }
     return (value as? [AnyObject]).map { "count=\($0.count)" } ?? "value"
+}
+
+/// withMessageCell's original axOffset lookup: filter every container cell, then index by the selected
+/// container's frame. The reference that `MessagesAppElements.messageCell(atOffset:from:in:)` must match.
+private func axBenchOffsetFullScan(
+    _ offset: Int,
+    from selected: Accessibility.Element,
+    in transcript: Accessibility.Element
+) throws -> Accessibility.Element {
+    let containerFrame = try selected.parent().frame()
+    let containerCells = try MessagesAppElements.messageContainerCells(in: transcript)
+    guard let idx = containerCells.firstIndex(where: { (try? $0.frame()) == containerFrame }) else {
+        throw ErrorMessage("Could not find target message cell")
+    }
+    let targetIndex = idx - offset
+    guard targetIndex >= 0, targetIndex < containerCells.count else {
+        throw ErrorMessage("Desired index \(targetIndex) is out of bounds (array count: \(containerCells.count))")
+    }
+    return try containerCells[targetIndex].children[0]
 }
