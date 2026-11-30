@@ -24,6 +24,16 @@ const ensureFullDiskAccess = () => {
   }
 }
 
+const isArchived = (thread: BeeperThread) => {
+  const archivedUpToOrder = thread.extra?.isArchivedUpToOrder
+  if (thread.isPinned || !archivedUpToOrder) return false
+  const unreadCountingOrders = thread.messages.items
+    .filter(message => message.extra?.countsAsUnread === true && message.sortKey !== 0)
+    .map(message => Number(message.sortKey))
+  const latestOrder = Math.max(thread.extra?.lastNotifiableMessageHsOrder ?? 0, ...unreadCountingOrders)
+  return archivedUpToOrder >= (latestOrder || Number.MIN_SAFE_INTEGER)
+}
+
 export default class AppleiMessage implements PlatformAPI {
   constructor(public readonly accountID: string) {}
 
@@ -225,21 +235,33 @@ export default class AppleiMessage implements PlatformAPI {
     if ('email' in ids) return { id: ids.email!, email: ids.email }
   }
 
-  getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg): Promise<PaginatedWithCursors<Thread>> => {
-    texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
-    if (texts.isLoggingEnabled) console.time('imsg getThreads')
+  private getThreadsPage = async (folderName: ThreadFolderName, pagination?: PaginationArg) => {
     const response = parseSwiftMessageAPIJSON<PaginatedWithCursors<Thread>>(await this.swiftPlatformAPI!.getThreads(
       folderName,
       pagination,
     ))
-    if (texts.isLoggingEnabled) console.timeEnd('imsg getThreads')
-    if (folderName === 'normal' && !pagination?.cursor) {
-      await this.startEventWatchingAfterInitialThreads()
-    }
     return {
       ...response,
       items: response.items.map(thread => this.applyPersistedThreadState(thread)),
     }
+  }
+
+  getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg, excludeArchived?: boolean): Promise<PaginatedWithCursors<Thread>> => {
+    texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
+    if (texts.isLoggingEnabled) console.time('imsg getThreads')
+    let page = await this.getThreadsPage(folderName, pagination)
+    if (folderName === 'normal' && !pagination?.cursor) {
+      await this.startEventWatchingAfterInitialThreads()
+    }
+    const listed = (threads: Thread[]) => (excludeArchived ? threads.filter(thread => !isArchived(thread as BeeperThread)) : threads)
+    const items = listed(page.items)
+    const pageSize = page.items.length
+    while (excludeArchived && pagination?.direction !== 'after' && items.length < pageSize && page.hasMore && page.oldestCursor) {
+      page = await this.getThreadsPage(folderName, { cursor: page.oldestCursor, direction: 'before' })
+      items.push(...listed(page.items))
+    }
+    if (texts.isLoggingEnabled) console.timeEnd('imsg getThreads')
+    return { ...page, items }
   }
 
   getMessages = async (hashedThreadID: ThreadID, pagination?: PaginationArg): Promise<Paginated<Message>> => {
