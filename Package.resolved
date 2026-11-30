@@ -1,5 +1,5 @@
 {
-  "originHash" : "130357e6b454cb0704efe46028a4e13a0d1b264638f0ec40abbbbb5c102bf2b5",
+  "originHash" : "252250ff0a828d42b0ebdb6654fe981ebc980b2f89a21ad3e9aaae935961f7a1",
   "pins" : [
     {
       "identity" : "betterswiftax",
@@ -7,7 +7,7 @@
       "location" : "https://github.com/beeper/BetterSwiftAX.git",
       "state" : {
         "branch" : "perf",
-        "revision" : "1a40c72a6a33f956a245ef55452d4ce90ac693e3"
+        "revision" : "f641e31602d4199c9ade002dbcc4a8e22f5f1f8e"
       }
     },
     {
