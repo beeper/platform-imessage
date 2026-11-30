@@ -257,17 +257,17 @@ export default class AppleiMessage implements PlatformAPI {
     texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
     if (texts.isLoggingEnabled) console.time('imsg getThreads')
     let page = await this.getThreadsPage(folderName, pagination)
+    if (folderName === 'normal' && !pagination?.cursor) {
+      await this.startEventWatchingAfterInitialThreads()
+    }
     const listed = (threads: Thread[]) => (excludeArchived ? threads.filter(thread => !isArchived(thread as BeeperThread, excludeArchived)) : threads)
     const items = listed(page.items)
     const pageSize = page.items.length
-    while (excludeArchived && items.length < pageSize && page.hasMore && page.oldestCursor) {
+    while (excludeArchived && pagination?.direction !== 'after' && items.length < pageSize && page.hasMore && page.oldestCursor) {
       page = await this.getThreadsPage(folderName, { cursor: page.oldestCursor, direction: 'before' })
       items.push(...listed(page.items))
     }
     if (texts.isLoggingEnabled) console.timeEnd('imsg getThreads')
-    if (folderName === 'normal' && !pagination?.cursor) {
-      await this.startEventWatchingAfterInitialThreads()
-    }
     return { ...page, items }
   }
 
