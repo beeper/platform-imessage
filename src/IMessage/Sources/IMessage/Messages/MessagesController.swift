@@ -1616,8 +1616,12 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         let startTime = Date()
         defer { log.debug("activityObservation took \(startTime.timeIntervalSinceNow * -1000)ms") }
         #endif
-        guard let transcript = try? await elements.transcriptView,
-              let cellsToCheck = try? MessagesAppElements.threadActivityCells(in: transcript),
+        guard let transcript = try? await elements.transcriptView else { return .unknown }
+        return Self.activityObservation(in: transcript)
+    }
+
+    static func activityObservation(in transcript: Accessibility.Element) -> ThreadActivityObservation {
+        guard let cellsToCheck = try? MessagesAppElements.threadActivityCells(in: transcript),
               !cellsToCheck.isEmpty else {
             return .unknown
         }
@@ -1627,8 +1631,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             guard isMontereyOrUp else { return nil }
             for elt in cellsToCheck.reversed() {
                 guard let child = try? elt.children[0] else { continue }
-                let childRole = try? child.role()
-                let childDescription = try? child.localizedDescription()
+                let (childRole, childDescription) = (try? child.fetchOptional(\.role, \.localizedDescription)) ?? (nil, nil)
                 if childRole == Accessibility.Role.button,
                    childDescription == LocalizedStrings.notifyAnyway {
                     return .dndCanNotify
@@ -1642,15 +1645,16 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             return nil
         }()
         let isTyping = cellsToCheck.contains { elt in
-            let childCount = try? elt.children.count()
+            let (children, description, roleDescription) = (try? elt.fetchOptional(\.children, \.localizedDescription, \.roleDescription)) ?? (nil, nil, nil)
             // kabir: children can briefly be 0 for newly sent messages as well, so that by itself isn't a good enough heuristic
+            // the batch can drop AXChildren where the single-attribute count still answers
+            let childCount = children?.count ?? (try? elt.children.count())
             if childCount != 0 { return false }
-            let description = try? elt.localizedDescription()
             if description == LocalizedStrings.contactTyping { return true }
             if let description,
                LocalizedStrings.contactWithNameTypingFormat?.matches(description) == true { return true }
             // kb: the following return statement should probably be removed but i haven't tested on Big Sur to Ventura 13.2 so keeping just in case
-            return (try? elt.roleDescription().isEmpty) != false
+            return roleDescription?.isEmpty != false
         }
         return ThreadActivityObservation(
             activityType: isTyping ? .typing : .none,

@@ -67,8 +67,8 @@ private struct CharacterPickerPopover {
     }
 
     static func isPopover(_ element: Accessibility.Element) -> Bool {
-        (try? element.role()) == Accessibility.Role.popover ||
-            (try? element.roleDescription()) == "popover"
+        let (role, roleDescription) = (try? element.fetchOptional(\.role, \.roleDescription)) ?? (nil, nil)
+        return role == Accessibility.Role.popover || roleDescription == "popover"
     }
 
     private func popover(forWindow window: Window.Description) -> Accessibility.Element? {
@@ -102,8 +102,8 @@ private struct CharacterPickerPopover {
     }
 
     private static func isSearchTextField(_ element: Accessibility.Element) -> Bool {
-        (try? element.subrole()) == Accessibility.Subrole.searchField ||
-            (try? element.roleDescription()) == "search text field"
+        let (subrole, roleDescription) = (try? element.fetchOptional(\.subrole, \.roleDescription)) ?? (nil, nil)
+        return subrole == Accessibility.Subrole.searchField || roleDescription == "search text field"
     }
 }
 
@@ -131,9 +131,11 @@ struct ElementSearchError: Error, CustomStringConvertible {
 /// aim to reduce side effects (like calling actions) here
 final class MessagesAppElements {
     static func isMessageContainerCell(_ element: Accessibility.Element) throws -> Bool {
-        let hasDescription = try !(element.localizedDescription().isEmpty)
-        guard hasDescription else { return false }
-        return try element.children[0].supportedActions().contains(where: isReactAction)
+        let (description, children) = try element.fetchOptional(\.localizedDescription, \.children)
+        guard let description, !description.isEmpty else { return false }
+        // the batch can drop AXChildren where the single-attribute read still answers
+        let firstChild = try children?.first ?? element.children[0]
+        return try firstChild.supportedActions().contains(where: isReactAction)
     }
 
     static func isReactAction(_ action: Accessibility.Action) -> Bool {
@@ -187,7 +189,7 @@ final class MessagesAppElements {
         CharacterPickerPopover(app: app, ownerPID: runningApp.processIdentifier)
     }
 
-    private var cachedMainWindow: Accessibility.Element?
+    var cachedMainWindow: Accessibility.Element?
 
     init(runningApp: NSRunningApplication, openDeepLink: @escaping (MessagesDeepLink) async throws -> Void) {
         self.runningApp = runningApp
@@ -231,7 +233,7 @@ final class MessagesAppElements {
             dumpID = id
             do {
                 var buffer = ""
-                try (root ?? app).dumpXML(to: &buffer, maxDepth: 10, excludingPII: true, includeActions: false, includeSections: true)
+                try (root ?? app).dumpXML(to: &buffer, maxDepth: 10, excludingPII: true, includeActions: false, includeSections: true, adaptiveDroppedAttributeRetry: true)
                 log.error("[\(id)] AX dump for \(name):\n\(buffer)")
             } catch {
                 log.error("[\(id)] failed to dump AX tree for \(name): \(error)")
@@ -245,7 +247,8 @@ final class MessagesAppElements {
     var allWindows: [Accessibility.Element] { // takes ~0ms
         get {
             // after a window is moved to the new space, AX doesn't list the window in appWindows or children
-            (((try? app.appWindows()) ?? []) + [try? app.appMainWindow(), try? app.appFocusedWindow()]).compactMap { $0 }
+            let (windows, mainWindow, focusedWindow) = (try? app.fetchOptional(\.appWindows, \.appMainWindow, \.appFocusedWindow)) ?? (nil, nil, nil)
+            return (windows ?? []) + [mainWindow, focusedWindow].compactMap { $0 }
         }
     }
 
@@ -253,13 +256,13 @@ final class MessagesAppElements {
         try window.sections().lazy.compactMap { $0["SectionObject"].flatMap { Accessibility.Element(erased: $0) } }
     }
 
-    private static func getConversationList(window: Accessibility.Element, useFastPath: Bool) -> Accessibility.Element? {
+    static func getConversationList(window: Accessibility.Element, useFastPath: Bool) -> Accessibility.Element? {
         if useFastPath, let cl = try? getSectionObjects(window: window).first(where: { (try? $0.identifier()) == "ConversationList" }) { return cl }
         if let cl = window.recursivelyFindChild(withID: "ConversationList") { return cl }
         return nil
     }
 
-    private static func getCKConversationListCollectionView(window: Accessibility.Element) -> Accessibility.Element? {
+    static func getCKConversationListCollectionView(window: Accessibility.Element) -> Accessibility.Element? {
         window.recursivelyFindChild(withID: "CKConversationListCollectionView")
     }
 
@@ -373,7 +376,7 @@ final class MessagesAppElements {
     private func dumpAndLogApplicationTree() throws {
         var buffer = ""
         // 10 should be plenty
-        try app.dumpXML(to: &buffer, maxDepth: 10, excludingPII: true, includeActions: false, includeSections: true)
+        try app.dumpXML(to: &buffer, maxDepth: 10, excludingPII: true, includeActions: false, includeSections: true, adaptiveDroppedAttributeRetry: true)
         log.info("\(buffer)")
     }
 
@@ -513,8 +516,10 @@ final class MessagesAppElements {
         get async throws {
             try await find("iOSContentGroup") {
                 let window = try await mainWindow
-                return try window.children()
-                    .first(where: { (try? $0.subrole()) == "iOSContentGroup" && (try? $0.role()) == NSAccessibility.Role.group.rawValue })
+                return try window.children().first(where: {
+                    let (subrole, role) = (try? $0.fetchOptional(\.subrole, \.role)) ?? (nil, nil)
+                    return subrole == "iOSContentGroup" && role == NSAccessibility.Role.group.rawValue
+                })
             }
         }
     }
@@ -542,7 +547,8 @@ final class MessagesAppElements {
             // find element with class name `ChatKit.TapbackPickerEmojiTailView`
             // its localizedDescription is "Add custom emoji reaction", but it's likely different for non-en_US locales
             let elem = try (try? await iOSContentGroupFirstChild)?.children().first {
-                (try? $0.identifier()) == nil && (try? $0.role()) == "AXButton"
+                let (identifier, role) = (try? $0.fetchOptional(\.identifier, \.role)) ?? (nil, nil)
+                return identifier == nil && role == "AXButton"
             }
             return try elem.orThrow(ErrorMessage("couldn't find button to add custom emoji reaction"))
         }
@@ -673,9 +679,9 @@ final class MessagesAppElements {
                 try await self.find("alertSheetDeleteButton") {
                     let sheet = try await self.alertSheet
                     return try sheet.children().first {
-                        guard (try? $0.role()) == Accessibility.Role.button else { return false }
-                        let label = (try? $0.title())?.nonEmpty ?? (try? $0.localizedDescription())
-                        return label == LocalizedStrings.delete
+                        let (role, title, description) = (try? $0.fetchOptional(\.role, \.title, \.localizedDescription)) ?? (nil, nil, nil)
+                        guard role == Accessibility.Role.button else { return false }
+                        return (title?.nonEmpty ?? description) == LocalizedStrings.delete
                     }
                 }
             }
@@ -690,8 +696,9 @@ final class MessagesAppElements {
             let cells = try Self.threadActivityCells(in: transcriptView)
             return try cells.lazy.reversed().compactMap {
                 guard let child = try? $0.children[0],
-                      (try? child.role()) == Accessibility.Role.button,
-                      (try? child.localizedDescription()) == LocalizedStrings.notifyAnyway else {
+                      let (role, description) = try? child.fetchOptional(\.role, \.localizedDescription),
+                      role == Accessibility.Role.button,
+                      description == LocalizedStrings.notifyAnyway else {
                     return nil
                 }
                 return child
