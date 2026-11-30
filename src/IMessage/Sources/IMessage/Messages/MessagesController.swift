@@ -1645,11 +1645,11 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             return nil
         }()
         let isTyping = cellsToCheck.contains { elt in
-            let (children, description, roleDescription) = (try? elt.fetchOptional(\.children, \.localizedDescription, \.roleDescription)) ?? (nil, nil, nil)
             // kabir: children can briefly be 0 for newly sent messages as well, so that by itself isn't a good enough heuristic
-            // the batch can drop AXChildren where the single-attribute count still answers
-            let childCount = children?.count ?? (try? elt.children.count())
+            // Most cells have children, so the cheap count rules them out before anything else is read.
+            let childCount = try? elt.children.count()
             if childCount != 0 { return false }
+            let (description, roleDescription) = (try? elt.fetchOptional(\.localizedDescription, \.roleDescription)) ?? (nil, nil)
             if description == LocalizedStrings.contactTyping { return true }
             if let description,
                LocalizedStrings.contactWithNameTypingFormat?.matches(description) == true { return true }

@@ -290,6 +290,9 @@ private struct AXBench {
         var results: [AXBenchResult] = []
         func runStage(_ probes: [AXBenchProbe]) async {
             for probe in probes where config.includes(probe.name) {
+                // Let work a previous probe left queued in Messages (e.g. a dump's retries) drain, so it
+                // isn't billed to this one.
+                try? await Task.sleep(forTimeInterval: 0.1)
                 results.append(await measure(probe))
             }
         }
@@ -300,6 +303,7 @@ private struct AXBench {
             }
         }
 
+        if target != nil { try await settle() }
         let transcript = try? await elements.transcriptView
         await runStage(threadProbes(elements: elements, window: window, transcript: transcript))
 
@@ -317,6 +321,7 @@ private struct AXBench {
         }
         do {
             let selected = try await selectedCell()
+            try await settle()
             let transcript = try await elements.transcriptView
             await runStage(messageProbes(transcript: transcript, selected: selected))
         } catch {
@@ -332,6 +337,7 @@ private struct AXBench {
                 else { return nil }
                 return reply
             }
+            try await settle()
             await runStage(replyProbes(elements: elements, reply: reply))
             try? reply.cancel() // as closeReplyTranscriptView does
         } catch {
@@ -348,6 +354,7 @@ private struct AXBench {
             _ = try await waitFor("tapback picker", timeout: 5) { () async -> Bool? in
                 ((try? await elements.iOSContentGroupFirstChild.children.count()) ?? 0) > 0 ? true : nil
             }
+            try await settle()
             await runStage(tapbackProbes(elements: elements))
             try? react() // performing it again closes the picker
         } catch {
@@ -453,6 +460,21 @@ private struct AXBench {
             .init(name: "thread/menu bar item toggleHideAlerts:") {
                 .element(try await elements.conversationMenuItem("toggleHideAlerts:"))
             },
+            // Wrapper overhead: the same reads through raw HIServices and through BetterSwiftAX.
+            .init(name: "lib/raw AXSections") { .text(axBenchRawCount(window, "AXSections")) },
+            .init(name: "lib/sections()") { .text("count=\(try window.sections().count)") },
+            .init(name: "lib/raw AXChildren (transcript)") { .text(axBenchRawCount(try requireTranscript(), kAXChildrenAttribute)) },
+            .init(name: "lib/children() (transcript)") { .elements(try requireTranscript().children()) },
+            .init(name: "lib/raw AXIdentifier x sections") {
+                let sections = try window.sections().compactMap { $0["SectionObject"].flatMap { Accessibility.Element(erased: $0) } }
+                for section in sections { _ = axBenchRawCount(section, kAXIdentifierAttribute) }
+                return .text("count=\(sections.count)")
+            },
+            .init(name: "lib/identifier() x sections") {
+                let sections = try window.sections().compactMap { $0["SectionObject"].flatMap { Accessibility.Element(erased: $0) } }
+                for section in sections { _ = try? section.identifier() }
+                return .text("count=\(sections.count)")
+            },
             // Library-level traversals over the main window
             .init(name: "thread/recursiveChildren (main window)") {
                 var count = 0
@@ -541,6 +563,12 @@ private struct AXBench {
         return try await waitFor(description, timeout: 5, condition)
     }
 
+    /// Lets animations and layout from a state change finish before timing starts. Without it, a build
+    /// that reaches the state sooner starts measuring earlier in the transition and looks slower.
+    private func settle() async throws {
+        try await Task.sleep(forTimeInterval: 1.0)
+    }
+
     private func waitFor<T>(_ description: String, timeout: TimeInterval, _ condition: () async -> T?) async throws -> T {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -606,4 +634,11 @@ private func fingerprint(_ element: Accessibility.Element) -> String {
         parts.append("#" + (structural ? identifier : "<id>"))
     }
     return parts.joined(separator: " ")
+}
+
+/// Reads one attribute with raw `AXUIElementCopyAttributeValue`, for comparing against the wrapper.
+private func axBenchRawCount(_ element: Accessibility.Element, _ attribute: String) -> String {
+    var value: AnyObject?
+    guard AXUIElementCopyAttributeValue(element.raw, attribute as CFString, &value) == .success, let value else { return "error" }
+    return (value as? [AnyObject]).map { "count=\($0.count)" } ?? "value"
 }
