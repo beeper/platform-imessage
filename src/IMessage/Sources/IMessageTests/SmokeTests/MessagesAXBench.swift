@@ -29,8 +29,12 @@ import IMessageCore
 //   IMESSAGE_AX_BENCH_PID=pid        attach mode: target this Messages process (default: the only running one)
 //   IMESSAGE_AX_BENCH_THREAD=guid    launch mode: chat to open (default: picked from chat.db)
 //   IMESSAGE_AX_BENCH_MESSAGE=guid   launch mode: message in that chat to select (default: its latest text message)
-//   IMESSAGE_AX_BENCH_OUT=path       also write results as JSON
+//   IMESSAGE_AX_BENCH_OUT=path       write results as JSON (render with `scripts/ax-bench compare`)
 //   IMESSAGE_AX_BENCH_LABEL=text     label recorded in the JSON (e.g. the BetterSwiftAX ref)
+//
+// `check/` probes compare a lookup this branch added against the code path it replaced, by element
+// identity, and run once untimed. `// ax-bench:new-api-begin/end` marks the probes that use APIs `main`
+// doesn't have, so a baseline bench built from `main` can strip them.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["IMESSAGE_RUN_AX_BENCH"] == "1"))
 @MainActor
 func messagesAXBench() async throws {
@@ -50,7 +54,7 @@ func messagesAXBench() async throws {
         let app = try axBenchAttachedApp(pid: config.pid)
         report = try await runSmokeWorker { try await AXBench(app: app, config: config, target: nil).run() }
     }
-    print(report.table())
+    print(report.summary())
     if let path = config.outputPath {
         let data = try JSONSerialization.data(withJSONObject: report.json(), options: [.prettyPrinted, .sortedKeys])
         try data.write(to: URL(fileURLWithPath: path))
@@ -113,12 +117,7 @@ private func axBenchAttachedApp(pid: pid_t?) throws -> NSRunningApplication {
 /// The most recently active 1:1 chat with no unread incoming messages, and its latest plain text
 /// message. Read-only; identifiers are never logged.
 private func axBenchPickTarget() throws -> AXBenchTarget {
-    let process = Process()
-    let output = Pipe()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-    process.arguments = [
-        "-readonly", "-separator", "\t",
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db").path,
+    let rows = try smokeQueryChatDB(
         """
         SELECT c.guid, m.guid FROM chat c
         JOIN chat_message_join j ON j.chat_id = c.ROWID
@@ -130,17 +129,12 @@ private func axBenchPickTarget() throws -> AXBenchTarget {
           )
         ORDER BY m.date DESC LIMIT 1;
         """,
-    ]
-    process.standardOutput = output
-    process.standardError = Pipe()
-    try process.run()
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    try #require(process.terminationStatus == 0, "Picking a chat requires Messages data access for the terminal")
-    let fields = (String(data: data, encoding: .utf8) ?? "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .split(separator: "\t")
-    try #require(fields.count == 2, "Found no 1:1 chat without unread incoming messages; pass IMESSAGE_AX_BENCH_THREAD/_MESSAGE")
+        purpose: "Picking a chat"
+    )
+    let fields = try #require(
+        rows.first.flatMap { $0.count == 2 ? $0 : nil },
+        "Found no 1:1 chat without unread incoming messages; pass IMESSAGE_AX_BENCH_THREAD/_MESSAGE"
+    )
     return AXBenchTarget(threadID: String(fields[0]), messageGUID: String(fields[1]))
 }
 
@@ -169,6 +163,8 @@ private struct AXBenchProbe {
     /// For elements that may legitimately be missing in this state: not finding one (an error or
     /// nil) is the result "absent" rather than a failure.
     var optional = false
+    /// Run once, with no warmup: for `check/` probes, whose cost isn't what's being measured.
+    var once = false
     let run: () async throws -> AXBenchOutcome
 }
 
@@ -182,20 +178,6 @@ private struct AXBenchResult {
     /// False when a later iteration returned a different element than the first (by CFEqual).
     var sameElement = true
 
-    var ok: Int { samplesMs.count - failures }
-    var dominantFingerprint: String {
-        if let error = firstError, fingerprints.isEmpty { return "error: \(error)" }
-        return fingerprints.max { $0.value < $1.value }?.key ?? "-"
-    }
-    var isStable: Bool { fingerprints.count <= 1 && failures == 0 }
-
-    func percentile(_ p: Double) -> Double? {
-        guard !samplesMs.isEmpty else { return nil }
-        let sorted = samplesMs.sorted()
-        let rank = p * Double(sorted.count - 1)
-        let lower = Int(rank.rounded(.down)), upper = Int(rank.rounded(.up))
-        return sorted[lower] + (sorted[upper] - sorted[lower]) * (rank - Double(lower))
-    }
 }
 
 private struct AXBenchReport {
@@ -204,28 +186,10 @@ private struct AXBenchReport {
     let appWasHidden: Bool
     let results: [AXBenchResult]
 
-    func table() -> String {
-        func pad(_ s: String, _ width: Int, left: Bool = false) -> String {
-            let fill = String(repeating: " ", count: max(0, width - s.count))
-            return left ? s + fill : fill + s
-        }
-        func ms(_ value: Double?) -> String { value.map { String(format: "%.2f", $0) } ?? "-" }
-        var lines = [
-            "AX_BENCH Messages pid=\(pid) mode=\(config.launch ? "launch" : "attach") hidden=\(appWasHidden) "
-                + "iterations=\(config.iterations) warmup=\(config.warmup)\(config.label.map { " label=\($0)" } ?? "")",
-            "\(pad("Probe", 44, left: true)) \(pad("p50 ms", 9)) \(pad("p90 ms", 9)) \(pad("min", 8)) \(pad("max", 8)) \(pad("ok", 6))  Result",
-            String(repeating: "-", count: 118),
-        ]
-        for result in results {
-            var flag = result.isStable ? "" : "  ⚠️ UNSTABLE"
-            if !result.sameElement { flag += "  (new element each call)" }
-            lines.append(
-                "\(pad(result.name, 44, left: true)) \(pad(ms(result.percentile(0.5)), 9)) \(pad(ms(result.percentile(0.9)), 9)) "
-                    + "\(pad(ms(result.samplesMs.min()), 8)) \(pad(ms(result.samplesMs.max()), 8)) "
-                    + "\(pad("\(result.ok)/\(result.samplesMs.count)", 6))  \(result.dominantFingerprint)\(flag)"
-            )
-        }
-        return lines.joined(separator: "\n")
+    func summary() -> String {
+        let failed = results.filter { $0.failures > 0 || $0.firstError != nil }.map(\.name)
+        return "AX_BENCH Messages pid=\(pid) mode=\(config.launch ? "launch" : "attach") hidden=\(appWasHidden) "
+            + "probes=\(results.count) failed=\(failed.isEmpty ? "none" : failed.joined(separator: ", "))"
     }
 
     func json() -> [String: Any] {
@@ -247,8 +211,6 @@ private struct AXBenchReport {
                     "failures": result.failures,
                     "error": result.firstError ?? NSNull(),
                     "fingerprints": result.fingerprints,
-                    "result": result.dominantFingerprint,
-                    "stable": result.isStable,
                     "sameElement": result.sameElement,
                 ]
             },
@@ -283,8 +245,8 @@ private struct AXBench {
             }
         } else {
             window = try #require(elements.getMainWindow(), "Messages has no main window; open it and rerun")
+            elements.cachedMainWindow = window
         }
-        elements.cachedMainWindow = window
         let appWasHidden = app.isHidden
 
         var results: [AXBenchResult] = []
@@ -379,13 +341,18 @@ private struct AXBench {
             try MessagesAppElements.getConversationList(window: window, useFastPath: true)
                 .orThrow(ErrorMessage("ConversationList not found"))
         }
+        // Resolved once, so the probes below time only the read they name.
+        let selectedRow = try? conversationList().selectedChildren[0]
+        func requireSelectedRow() throws -> Accessibility.Element {
+            try selectedRow.orThrow(ErrorMessage("no selected conversation row"))
+        }
         return [
             // Window resolution
             .init(name: "thread/allWindows") { .elements(elements.allWindows) },
             .init(name: "thread/getMainWindow (uncached)") { .element(elements.getMainWindow()) },
             .init(name: "thread/isMainWindow") { .text("\(elements.isMainWindow(window: window))") },
             // ax-bench:new-api-begin
-            .init(name: "check/isMainWindow sections path finds the tree's list") {
+            .init(name: "check/isMainWindow sections path finds the tree's list", once: true) {
                 let fast = MessagesAppElements.sectionConversationList(inside: window)
                 let tree = MessagesAppElements.getConversationList(window: window, useFastPath: false)
                 return .text(fast != nil && fast == tree ? "same" : "DIFFERENT (sections=\(fast != nil), tree=\(tree != nil))")
@@ -414,13 +381,13 @@ private struct AXBench {
             .init(name: "thread/conversationList rows") { .elements(try conversationList().children()) },
             .init(name: "thread/selectedThreadCell") { .element(try? conversationList().selectedChildren[0]) },
             .init(name: "thread/selectedThreadCell isInViewport") {
-                .text("\(try conversationList().selectedChildren[0].isInViewport)")
+                .text("\(try requireSelectedRow().isInViewport)")
             },
             .init(name: "thread/selectedThreadCell actions") {
-                .text("count=\(try conversationList().selectedChildren[0].supportedActions().count)")
+                .text("count=\(try requireSelectedRow().supportedActions().count)")
             },
             .init(name: "thread/selectedThreadCell label") {
-                let row = try conversationList().selectedChildren[0]
+                let row = try requireSelectedRow()
                 _ = (try? row.attribute(Accessibility.Names.AttributeName<[String]>("AXUserInputLabels"))().first)
                     ?? (try? row.localizedDescription())
                 return .text("read")
@@ -433,7 +400,7 @@ private struct AXBench {
                 .element(await elements.openReplyTranscriptView)
             },
             // ax-bench:new-api-begin
-            .init(name: "check/openReplyTranscriptView agrees (closed)") {
+            .init(name: "check/openReplyTranscriptView agrees (closed)", once: true) {
                 let fast = await elements.openReplyTranscriptView
                 let full = try? await elements.replyTranscriptView
                 return .text(fast == full ? "same" : "DIFFERENT (fast=\(fast != nil), full=\(full != nil))")
@@ -483,12 +450,12 @@ private struct AXBench {
             .init(name: "lib/raw AXChildren (transcript)") { .text(axBenchRawCount(try requireTranscript(), kAXChildrenAttribute)) },
             .init(name: "lib/children() (transcript)") { .elements(try requireTranscript().children()) },
             .init(name: "lib/raw AXIdentifier x sections") {
-                let sections = try window.sections().compactMap { $0["SectionObject"].flatMap { Accessibility.Element(erased: $0) } }
+                let sections = Array(try MessagesAppElements.getSectionObjects(window: window))
                 for section in sections { _ = axBenchRawCount(section, kAXIdentifierAttribute) }
                 return .text("count=\(sections.count)")
             },
             .init(name: "lib/identifier() x sections") {
-                let sections = try window.sections().compactMap { $0["SectionObject"].flatMap { Accessibility.Element(erased: $0) } }
+                let sections = Array(try MessagesAppElements.getSectionObjects(window: window))
                 for section in sections { _ = try? section.identifier() }
                 return .text("count=\(sections.count)")
             },
@@ -533,7 +500,7 @@ private struct AXBench {
                 .element(try MessagesAppElements.messageCell(atOffset: 1, from: selected, in: transcript))
             },
             // ax-bench:new-api-begin
-            .init(name: "check/axOffset walk agrees with full scan") {
+            .init(name: "check/axOffset walk agrees with full scan", once: true) {
                 // Every offset that the full scan can resolve, in both directions, plus one past each end.
                 let cells = try MessagesAppElements.messageContainerCells(in: transcript)
                 var mismatches: [Int] = []
@@ -554,7 +521,7 @@ private struct AXBench {
             .init(name: "reply/replyTranscriptView") { .element(try await elements.replyTranscriptView) },
             .init(name: "reply/closeReplyTranscriptView check (open)") { .element(await elements.openReplyTranscriptView) },
             // ax-bench:new-api-begin
-            .init(name: "check/openReplyTranscriptView agrees (open)") {
+            .init(name: "check/openReplyTranscriptView agrees (open)", once: true) {
                 let fast = await elements.openReplyTranscriptView
                 let full = try? await elements.replyTranscriptView
                 return .text(fast != nil && fast == full ? "same" : "DIFFERENT (fast=\(fast != nil), full=\(full != nil))")
@@ -604,21 +571,18 @@ private struct AXBench {
     }
 
     private func waitFor<T>(_ description: String, timeout: TimeInterval, _ condition: () async -> T?) async throws -> T {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if let value = await condition() { return value }
-            try await Task.sleep(forTimeInterval: 0.1)
+        try await retry(withTimeout: timeout, interval: 0.1) {
+            try await condition().orThrow(ErrorMessage("timed out after \(Int(timeout))s waiting for \(description)"))
         }
-        throw ErrorMessage("timed out after \(Int(timeout))s waiting for \(description)")
     }
 
     private func measure(_ probe: AXBenchProbe) async -> AXBenchResult {
-        for _ in 0..<config.warmup {
+        for _ in 0..<(probe.once ? 0 : config.warmup) {
             _ = try? await probe.run()
         }
         var result = AXBenchResult(name: probe.name)
         var firstElement: Accessibility.Element??
-        for _ in 0..<config.iterations {
+        for _ in 0..<(probe.once ? 1 : config.iterations) {
             let start = DispatchTime.now().uptimeNanoseconds
             let outcome: Result<AXBenchOutcome, Error>
             do {

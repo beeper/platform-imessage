@@ -2,9 +2,9 @@
 # Benchmark (and sanity-check) the AX element lookups MessagesAppElements performs against the
 # running Messages app, optionally across several BetterSwiftAX refs.
 #
-# Read-only: never presses, types, opens deep links, or changes the selection. Select a conversation
-# in Messages first so the transcript probes have something to find. Needs Accessibility permission
-# for your terminal.
+# By default it attaches read-only to the running Messages: it never presses, types, opens deep links,
+# or changes the selection, so select a conversation first for the transcript probes. --launch drives
+# its own hidden instance instead. Needs Accessibility permission for your terminal.
 #
 #   scripts/ax-bench                         bench with the BetterSwiftAX that Package.swift resolves
 #   scripts/ax-bench --launch                bench a fresh hidden Messages instance, driven through a selected

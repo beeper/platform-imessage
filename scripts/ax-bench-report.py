@@ -91,7 +91,6 @@ def load(paths):
                     "failures": 0,
                     "fingerprints": collections.Counter(),
                     "error": None,
-                    "stable": True,
                     "sameElement": True,
                     "rounds": [],
                 },
@@ -100,9 +99,8 @@ def load(paths):
             merged["rounds"].append(probe["samplesMs"])
             merged["failures"] += probe["failures"]
             merged["fingerprints"].update(probe["fingerprints"])
-            merged["error"] = merged["error"] or probe.get("error")
-            merged["stable"] = merged["stable"] and probe["stable"]
-            merged["sameElement"] = merged["sameElement"] and probe.get("sameElement", True)
+            merged["error"] = merged["error"] or probe["error"]
+            merged["sameElement"] = merged["sameElement"] and probe["sameElement"]
     return labels
 
 
@@ -114,7 +112,7 @@ def result_of(stats):
 
 def flags(stats):
     out = []
-    if len(stats["fingerprints"]) > 1 or not stats["stable"]:
+    if len(stats["fingerprints"]) > 1:
         out.append("unstable")
     if not stats["sameElement"]:
         out.append("new element each call")
@@ -142,7 +140,8 @@ def compare(labels):
     width = max(18, *(len(n) for n in names))
     print(f"\n== p50 ms by BetterSwiftAX ref (change vs {base})")
     print(f"{'Probe':<44} " + " ".join(f"{n[:width]:>{width}}" for n in names) + "  Result")
-    print("-" * (48 + (width + 1) * len(names) + 30))
+    rule = "-" * (48 + (width + 1) * len(names) + 30)
+    print(rule)
     mismatches = []
     totals = {n: 0.0 for n in names}
     for probe in all_probes:
@@ -166,13 +165,13 @@ def compare(labels):
             mismatches.append(probe)
             summary = "≠ " + " | ".join(f"{n}: {r}" for n, r, _ in results)
         else:
-            summary = (results[0][1] if results else "-") + "".join(f for _, _, f in results[:1])
+            summary = results[0][1] + results[0][2] if results else "-"
         print(f"{probe:<44} " + " ".join(f"{c:>{width}}" for c in cells) + f"  {summary}")
     total_cells = [fmt_ms(totals[base])] + [
         f"{fmt_ms(totals[n])} {(totals[n] - totals[base]) / totals[base] * 100:+.0f}%" if totals[base] else fmt_ms(totals[n])
         for n in names[1:]
     ]
-    print("-" * (48 + (width + 1) * len(names) + 30))
+    print(rule)
     print(f"{'sum of p50':<44} " + " ".join(f"{c:>{width}}" for c in total_cells))
     print(f"\n▲/▼: p < {SIGNIFICANCE} (Mann-Whitney U) and the same direction in every round; (±n%): within noise")
     if mismatches:

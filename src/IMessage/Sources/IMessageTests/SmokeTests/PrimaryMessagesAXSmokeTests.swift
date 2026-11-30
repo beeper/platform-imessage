@@ -79,20 +79,10 @@ func primaryMessagesAXSmoke() async throws {
 
 // Select only conversations with no unread incoming messages. Never log identifiers.
 private func primarySmokeReadChatURLs() throws -> [MessagesDeepLink] {
-    let process = Process()
-    let output = Pipe()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-    process.arguments = [
-        "-readonly", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db").path,
+    let ids = try smokeQueryChatDB(
         "SELECT c.guid FROM chat c WHERE c.guid LIKE '%;-;%' AND EXISTS (SELECT 1 FROM chat_message_join j WHERE j.chat_id=c.ROWID) AND NOT EXISTS (SELECT 1 FROM chat_message_join j JOIN message m ON m.ROWID=j.message_id WHERE j.chat_id=c.ROWID AND m.is_from_me=0 AND m.is_read=0) ORDER BY c.ROWID DESC LIMIT 2;",
-    ]
-    process.standardOutput = output
-    process.standardError = Pipe()
-    try process.run()
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    try #require(process.terminationStatus == 0, "Read-only chat selection requires Messages data access")
-    let ids = try #require(String(data: data, encoding: .utf8)).split(separator: "\n")
+        purpose: "Read-only chat selection"
+    ).compactMap(\.first)
     let requiredChats = 2
     try #require(ids.count == requiredChats, "Requires two existing conversations with no unread incoming messages")
     return try ids.map { try MessagesDeepLink(threadID: String($0), body: nil) }
