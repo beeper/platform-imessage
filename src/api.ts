@@ -3,7 +3,7 @@ import path from 'path'
 import { setTimeout as sleep } from 'timers/promises'
 import { PlatformAPI, ServerEventType, OnServerEventCallback, Paginated, Thread, LoginResult, Message, CurrentUser, MessageContent, PaginationArg, ActivityType, User, texts, ServerEvent, MessageSendOptions, PhoneNumber, GetAssetOptions, SerializedSession, ThreadFolderName, SearchMessageOptions, ThreadID, MessageID, ClientContext, PaginatedWithCursors, ThreadReminder, Awaitable, ReAuthError } from '@textshq/platform-sdk'
 
-import { BeeperAttachment, BeeperThread, TranscriptionResult } from './desktop-types'
+import { ArchiveAllState, BeeperAttachment, BeeperThread, TranscriptionResult } from './desktop-types'
 import { APP_BUNDLE_ID } from './constants'
 import { IS_BIG_SUR_OR_UP, MIN_MACOS_VERSION_ERROR, REQUIRES_FULL_DISK_ACCESS } from './common-constants'
 import { csrStatus } from './csr'
@@ -22,6 +22,23 @@ const ensureFullDiskAccess = () => {
   if (imessage.MacPermissions.getAuthStatus('full-disk-access') !== 'authorized') {
     throw new ReAuthError('Full Disk Access is required for iMessage. Reconnect and enable Beeper in System Settings > Privacy & Security > Full Disk Access.')
   }
+}
+
+const isArchived = (thread: BeeperThread, { archivedOn, type }: ArchiveAllState) => {
+  if (thread.isPinned) return false
+  const extra = thread.extra ?? {}
+  if (extra.isArchivedUpToOrder) {
+    const unreadCountingOrders = thread.messages.items
+      .filter(message => message.extra?.countsAsUnread === true && message.sortKey !== 0)
+      .map(message => Number(message.sortKey))
+    const latestOrder = Math.max(extra.lastNotifiableMessageHsOrder ?? 0, ...unreadCountingOrders)
+    return extra.isArchivedUpToOrder >= (latestOrder || Number.MIN_SAFE_INTEGER)
+  }
+  const isUnread = thread.isMarkedUnread || (thread.unreadCount ?? 0) > 0
+  return archivedOn !== undefined
+    && extra.isArchivedUpto === undefined && extra.isArchivedUpToOrder === undefined
+    && thread.timestamp != null && +thread.timestamp <= archivedOn
+    && (type === 'all' || (type === 'read' && !isUnread))
 }
 
 export default class AppleiMessage implements PlatformAPI {
@@ -225,21 +242,33 @@ export default class AppleiMessage implements PlatformAPI {
     if ('email' in ids) return { id: ids.email!, email: ids.email }
   }
 
-  getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg): Promise<PaginatedWithCursors<Thread>> => {
-    texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
-    if (texts.isLoggingEnabled) console.time('imsg getThreads')
+  private getThreadsPage = async (folderName: ThreadFolderName, pagination?: PaginationArg) => {
     const response = parseSwiftMessageAPIJSON<PaginatedWithCursors<Thread>>(await this.swiftPlatformAPI!.getThreads(
       folderName,
       pagination,
     ))
-    if (texts.isLoggingEnabled) console.timeEnd('imsg getThreads')
-    if (folderName === 'normal' && !pagination?.cursor) {
-      await this.startEventWatchingAfterInitialThreads()
-    }
     return {
       ...response,
       items: response.items.map(thread => this.applyPersistedThreadState(thread)),
     }
+  }
+
+  getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg, excludeArchived?: ArchiveAllState): Promise<PaginatedWithCursors<Thread>> => {
+    texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
+    if (texts.isLoggingEnabled) console.time('imsg getThreads')
+    let page = await this.getThreadsPage(folderName, pagination)
+    const listed = (threads: Thread[]) => (excludeArchived ? threads.filter(thread => !isArchived(thread as BeeperThread, excludeArchived)) : threads)
+    const items = listed(page.items)
+    const pageSize = page.items.length
+    while (excludeArchived && items.length < pageSize && page.hasMore && page.oldestCursor) {
+      page = await this.getThreadsPage(folderName, { cursor: page.oldestCursor, direction: 'before' })
+      items.push(...listed(page.items))
+    }
+    if (texts.isLoggingEnabled) console.timeEnd('imsg getThreads')
+    if (folderName === 'normal' && !pagination?.cursor) {
+      await this.startEventWatchingAfterInitialThreads()
+    }
+    return { ...page, items }
   }
 
   getMessages = async (hashedThreadID: ThreadID, pagination?: PaginationArg): Promise<Paginated<Message>> => {

@@ -108,3 +108,8 @@ export interface BeeperThread extends Omit<Thread, 'extra' | 'partialLastMessage
   lastReadMessageSortKey?: BeeperMessage['sortKey']
   powerLevels?: unknown /* PowerLevelsEventContent */
 }
+
+export type ArchiveAllState = {
+  archivedOn?: number
+  type?: 'all' | 'read'
+}
