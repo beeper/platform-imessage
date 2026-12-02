@@ -114,7 +114,8 @@ private func axBenchAttachedApp(pid: pid_t?) throws -> NSRunningApplication {
     )
 }
 
-/// The most recently active 1:1 chat with no unread incoming messages, and its latest plain text
+/// The most recently active 1:1 chat with at least 20 messages (so the transcript has cells around the
+/// selection) and no unread incoming messages, and its latest plain text
 /// message. Read-only; identifiers are never logged.
 private func axBenchPickTarget() throws -> AXBenchTarget {
     let rows = try smokeQueryChatDB(
@@ -123,6 +124,7 @@ private func axBenchPickTarget() throws -> AXBenchTarget {
         JOIN chat_message_join j ON j.chat_id = c.ROWID
         JOIN message m ON m.ROWID = j.message_id
         WHERE c.guid LIKE '%;-;%' AND m.item_type = 0 AND m.associated_message_type = 0 AND m.text IS NOT NULL
+          AND (SELECT COUNT(*) FROM chat_message_join j3 WHERE j3.chat_id = c.ROWID) >= 20
           AND NOT EXISTS (
             SELECT 1 FROM chat_message_join j2 JOIN message m2 ON m2.ROWID = j2.message_id
             WHERE j2.chat_id = c.ROWID AND m2.is_from_me = 0 AND m2.is_read = 0

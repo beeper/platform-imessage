@@ -42,7 +42,7 @@ var products: [Product] = [
 // Point at a local BetterSwiftAX checkout (e.g. for `scripts/ax-bench --ref`). Its directory must be named BetterSwiftAX.
 let betterSwiftAXDependency: Package.Dependency = Context.environment["IMESSAGE_BETTERSWIFTAX_PATH"]
     .map { .package(path: $0) }
-    ?? .package(url: "https://github.com/beeper/BetterSwiftAX.git", branch: "perf")
+    ?? .package(url: "https://github.com/beeper/BetterSwiftAX.git", from: "0.5.0")
 
 var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/sindresorhus/ExceptionCatcher", from: "2.0.1"),
