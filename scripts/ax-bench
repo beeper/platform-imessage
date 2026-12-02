@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Benchmark (and sanity-check) the AX element lookups MessagesAppElements performs against the
+# running Messages app, optionally across several BetterSwiftAX refs.
+#
+# By default it attaches read-only to the running Messages: it never presses, types, opens deep links,
+# or changes the selection, so select a conversation first for the transcript probes. --launch drives
+# its own hidden instance instead. Needs Accessibility permission for your terminal.
+#
+#   scripts/ax-bench                         bench with the BetterSwiftAX that Package.swift resolves
+#   scripts/ax-bench --launch                bench a fresh hidden Messages instance, driven through a selected
+#                                            message, the reply overlay, and the tapback picker (most complete)
+#   scripts/ax-bench --ref main --ref perf   A/B two refs (interleaved per round), flag differing selections
+#   scripts/ax-bench --ref ~/src/BetterSwiftAX --filter transcript,messageBody -n 30
+#   scripts/ax-bench compare a.json b.json   re-render or compare earlier results
+#
+# Options:
+#   --launch         launch and drive a separate hidden Messages instance (quit afterwards) instead of attaching
+#                    read-only to the running one. Opens a 1:1 chat with no unread incoming messages; never
+#                    sends, reacts, or types. --thread/--message override which chat and message it opens.
+#   --thread GUID    with --launch: chat GUID to open
+#   --message GUID   with --launch: message GUID in that chat to select
+#   --ref REF        BetterSwiftAX branch/tag/sha, or a local checkout path. Repeat to compare; the first is the baseline.
+#   -n N             timed iterations per probe per round (default 10)
+#   -w N             untimed warmup iterations per probe (default 1)
+#   --rounds R       repeat the whole run R times, alternating refs, and merge samples (default 1)
+#   --filter a,b     only probes whose name contains any of these (case-insensitive)
+#   --pid PID        target this Messages process (default: the only running one)
+#   --out DIR        where to write JSON results (default .build/ax-bench/runs/<timestamp>)
+#   --no-check       don't exit 1 when refs select different elements
+#
+# Environment:
+#   BETTERSWIFTAX_REPO   git repo to resolve refs from (default: a bare clone of github.com/beeper/BetterSwiftAX)
+set -eu -o pipefail
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+root="$here/.."
+cd "$root"
+work="$root/.build/ax-bench"
+
+if [[ "${1:-}" == "compare" ]]; then
+    shift
+    exec python3 "$here/ax-bench-report.py" "$@"
+fi
+
+refs=()
+iterations=10
+warmup=1
+rounds=1
+filter=""
+pid=""
+launch=""
+thread=""
+message=""
+out=""
+check="--check"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --ref) refs+=("$2"); shift 2 ;;
+        -n) iterations="$2"; shift 2 ;;
+        -w) warmup="$2"; shift 2 ;;
+        --rounds) rounds="$2"; shift 2 ;;
+        --filter) filter="$2"; shift 2 ;;
+        --pid) pid="$2"; shift 2 ;;
+        --launch) launch=1; shift ;;
+        --thread) thread="$2"; shift 2 ;;
+        --message) message="$2"; shift 2 ;;
+        --out) out="$2"; shift 2 ;;
+        --no-check) check=""; shift ;;
+        -h|--help) sed -n '2,/^set -eu/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+        *) echo "ax-bench: unknown argument: $1 (see --help)" >&2; exit 2 ;;
+    esac
+done
+
+out="${out:-$work/runs/$(date +%Y%m%d-%H%M%S)}"
+mkdir -p "$out"
+
+slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+
+source_repo() {
+    if [[ -n "${BETTERSWIFTAX_REPO:-}" ]]; then
+        printf '%s' "$BETTERSWIFTAX_REPO"
+        return
+    fi
+    local repo="$work/repo.git"
+    if [[ ! -d "$repo" ]]; then
+        git clone --quiet --bare https://github.com/beeper/BetterSwiftAX.git "$repo" >&2
+    else
+        git -C "$repo" fetch --quiet origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*' >&2
+    fi
+    printf '%s' "$repo"
+}
+
+# Prints a BetterSwiftAX checkout for REF. SwiftPM names a path dependency after its directory,
+# so every checkout lives in a directory named BetterSwiftAX.
+checkout_for() {
+    local ref="$1"
+    if [[ -d "$ref" ]]; then
+        local dir
+        dir="$(cd -- "$ref" && pwd)"
+        if [[ "$(basename -- "$dir")" == "BetterSwiftAX" ]]; then
+            printf '%s' "$dir"
+        else
+            local link="$work/links/$(slug "$dir")"
+            mkdir -p "$link"
+            ln -sfn "$dir" "$link/BetterSwiftAX"
+            printf '%s' "$link/BetterSwiftAX"
+        fi
+        return
+    fi
+    local repo sha
+    repo="$(source_repo)"
+    sha="$(git -C "$repo" rev-parse --verify --quiet "$ref^{commit}" || git -C "$repo" rev-parse --verify --quiet "origin/$ref^{commit}")" \
+        || { echo "ax-bench: can't resolve BetterSwiftAX ref '$ref' in $repo" >&2; exit 2; }
+    local dir="$work/checkouts/${sha:0:12}/BetterSwiftAX"
+    if [[ ! -d "$dir" ]]; then
+        mkdir -p "$dir"
+        git -C "$repo" archive "$sha" | tar -x -C "$dir"
+    fi
+    echo "ax-bench: $ref -> ${sha:0:12}" >&2
+    printf '%s' "$dir"
+}
+
+# Switching BetterSwiftAX to a path dependency rewrites Package.resolved; put it back afterwards.
+cp Package.resolved "$out/Package.resolved.orig"
+trap 'cp "$out/Package.resolved.orig" Package.resolved' EXIT
+
+labels=()
+checkouts=()
+scratches=()
+if [[ ${#refs[@]} -eq 0 ]]; then
+    labels=("current")
+    checkouts=("")
+    scratches=("$root/.build")
+else
+    for ref in "${refs[@]}"; do
+        if [[ -d "$ref" ]]; then
+            # A short label for a local checkout: dir@sha, plus +dirty for uncommitted changes.
+            label="$(basename -- "$(cd -- "$ref" && pwd)")"
+            if sha="$(git -C "$ref" rev-parse --short HEAD 2>/dev/null)"; then
+                label+="@$sha"
+                [[ -n "$(git -C "$ref" status --porcelain 2>/dev/null)" ]] && label+="+dirty"
+            fi
+            labels+=("$label")
+        else
+            labels+=("$ref")
+        fi
+        checkouts+=("$(checkout_for "$ref")")
+        scratches+=("$work/build/$(slug "$ref")")
+    done
+fi
+
+run_env() {
+    local i="$1"
+    if [[ -n "${checkouts[$i]}" ]]; then
+        env IMESSAGE_BETTERSWIFTAX_PATH="${checkouts[$i]}" "${@:2}"
+    else
+        env "${@:2}"
+    fi
+}
+
+for i in "${!labels[@]}"; do
+    log="$out/build-$(slug "${labels[$i]}").log"
+    echo "ax-bench: building tests for ${labels[$i]}" >&2
+    if ! run_env "$i" swift build --build-tests --scratch-path "${scratches[$i]}" >"$log" 2>&1; then
+        grep -E "error:" "$log" | head -20 >&2 || true
+        echo "ax-bench: build failed for ${labels[$i]} (full log: $log)" >&2
+        exit 1
+    fi
+done
+
+results=()
+for round in $(seq 1 "$rounds"); do
+    for i in "${!labels[@]}"; do
+        label="${labels[$i]}"
+        json="$out/$(slug "$label").r$round.json"
+        log="$out/$(slug "$label").r$round.log"
+        echo "ax-bench: round $round/$rounds: ${label}" >&2
+        if ! run_env "$i" \
+            IMESSAGE_RUN_AX_BENCH=1 \
+            IMESSAGE_AX_BENCH_ITERATIONS="$iterations" \
+            IMESSAGE_AX_BENCH_WARMUP="$warmup" \
+            IMESSAGE_AX_BENCH_FILTER="$filter" \
+            IMESSAGE_AX_BENCH_PID="$pid" \
+            IMESSAGE_AX_BENCH_LAUNCH="$launch" \
+            IMESSAGE_AX_BENCH_THREAD="$thread" \
+            IMESSAGE_AX_BENCH_MESSAGE="$message" \
+            IMESSAGE_AX_BENCH_OUT="$json" \
+            IMESSAGE_AX_BENCH_LABEL="$label" \
+            swift test --skip-build --scratch-path "${scratches[$i]}" --filter messagesAXBench >"$log" 2>&1 \
+            || [[ ! -f "$json" ]]; then
+            grep -E "recorded an issue|error" "$log" | head -10 >&2 || true
+            echo "ax-bench: bench failed for ${label} (full log: $log)" >&2
+            exit 1
+        fi
+        results+=("$json")
+    done
+done
+
+echo "ax-bench: results in $out" >&2
+python3 "$here/ax-bench-report.py" $check "${results[@]}"

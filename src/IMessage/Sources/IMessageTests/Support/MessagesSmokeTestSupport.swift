@@ -121,3 +121,24 @@ func smokeAssertParkedAX(elements: MessagesAppElements, window: UInt32, parking:
     try search.value(assign: original)
     #expect(try search.value() as? String == original)
 }
+
+/// Runs a read-only query against the user's chat.db and returns each row's tab-separated fields.
+func smokeQueryChatDB(_ sql: String, purpose: String) throws -> [[Substring]] {
+    let process = Process()
+    let output = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+    process.arguments = [
+        "-readonly", "-separator", "\t",
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db").path,
+        sql,
+    ]
+    process.standardOutput = output
+    process.standardError = Pipe()
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    try #require(process.terminationStatus == 0, "\(purpose) requires Messages data access for the terminal")
+    return try #require(String(data: data, encoding: .utf8))
+        .split(separator: "\n")
+        .map { $0.split(separator: "\t", omittingEmptySubsequences: false) }
+}

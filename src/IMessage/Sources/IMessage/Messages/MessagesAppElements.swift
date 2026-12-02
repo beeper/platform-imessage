@@ -67,8 +67,8 @@ private struct CharacterPickerPopover {
     }
 
     static func isPopover(_ element: Accessibility.Element) -> Bool {
-        (try? element.role()) == Accessibility.Role.popover ||
-            (try? element.roleDescription()) == "popover"
+        let (role, roleDescription) = (try? element.fetchOptional(\.role, \.roleDescription)) ?? (nil, nil)
+        return role == Accessibility.Role.popover || roleDescription == "popover"
     }
 
     private func popover(forWindow window: Window.Description) -> Accessibility.Element? {
@@ -102,8 +102,8 @@ private struct CharacterPickerPopover {
     }
 
     private static func isSearchTextField(_ element: Accessibility.Element) -> Bool {
-        (try? element.subrole()) == Accessibility.Subrole.searchField ||
-            (try? element.roleDescription()) == "search text field"
+        let (subrole, roleDescription) = (try? element.fetchOptional(\.subrole, \.roleDescription)) ?? (nil, nil)
+        return subrole == Accessibility.Subrole.searchField || roleDescription == "search text field"
     }
 }
 
@@ -142,6 +142,35 @@ final class MessagesAppElements {
 
     static func messageContainerCells(in transcriptView: Accessibility.Element) throws -> [Accessibility.Element] {
         return try transcriptView.children().filter { (try? Self.isMessageContainerCell($0)) ?? false }
+    }
+
+    /// The message cell `offset` message containers before the one holding `selected` (after it, when
+    /// negative), counting containers as `messageContainerCells` does. That filter reads every described
+    /// cell's actions, which Messages is slow to build (~5 ms each); this finds the selected container by
+    /// identity and checks only the cells it steps over.
+    static func messageCell(
+        atOffset offset: Int,
+        from selected: Accessibility.Element,
+        in transcriptView: Accessibility.Element
+    ) throws -> Accessibility.Element {
+        let cells = try transcriptView.children()
+        let container = try selected.parent()
+        var match = cells.firstIndex(of: container)
+        if match == nil {
+            let frame = try container.frame()
+            match = cells.firstIndex { (try? $0.frame()) == frame }
+        }
+        guard var index = match else { throw ErrorMessage("Could not find target message cell") }
+        let step = offset > 0 ? -1 : 1
+        var remaining = abs(offset)
+        while remaining > 0 {
+            index += step
+            guard cells.indices.contains(index) else {
+                throw ErrorMessage("Desired offset \(offset) is out of bounds")
+            }
+            if (try? isMessageContainerCell(cells[index])) == true { remaining -= 1 }
+        }
+        return try cells[index].children[0]
     }
 
     static func firstMessageCell(in transcriptView: Accessibility.Element) throws -> Accessibility.Element? {
@@ -187,7 +216,7 @@ final class MessagesAppElements {
         CharacterPickerPopover(app: app, ownerPID: runningApp.processIdentifier)
     }
 
-    private var cachedMainWindow: Accessibility.Element?
+    var cachedMainWindow: Accessibility.Element?
 
     init(runningApp: NSRunningApplication, openDeepLink: @escaping (MessagesDeepLink) async throws -> Void) {
         self.runningApp = runningApp
@@ -231,7 +260,7 @@ final class MessagesAppElements {
             dumpID = id
             do {
                 var buffer = ""
-                try (root ?? app).dumpXML(to: &buffer, maxDepth: 10, excludingPII: true, includeActions: false, includeSections: true)
+                try (root ?? app).dumpXML(to: &buffer, maxDepth: 10, excludingPII: true, includeActions: false, includeSections: true, adaptiveDroppedAttributeRetry: true)
                 log.error("[\(id)] AX dump for \(name):\n\(buffer)")
             } catch {
                 log.error("[\(id)] failed to dump AX tree for \(name): \(error)")
@@ -245,21 +274,27 @@ final class MessagesAppElements {
     var allWindows: [Accessibility.Element] { // takes ~0ms
         get {
             // after a window is moved to the new space, AX doesn't list the window in appWindows or children
-            (((try? app.appWindows()) ?? []) + [try? app.appMainWindow(), try? app.appFocusedWindow()]).compactMap { $0 }
+            let (windows, mainWindow, focusedWindow) = (try? app.fetchOptional(\.appWindows, \.appMainWindow, \.appFocusedWindow)) ?? (nil, nil, nil)
+            var seen = Set<Accessibility.Element>()
+            return ((windows ?? []) + [mainWindow, focusedWindow].compactMap { $0 }).filter { seen.insert($0).inserted }
         }
     }
 
-    private static func getSectionObjects(window: Accessibility.Element) throws -> LazyMapCollection<LazyFilterSequence<LazyMapSequence<LazySequence<[[String: CFTypeRef]]>.Elements, Accessibility.Element?>>, Accessibility.Element> {
+    static func getSectionObjects(window: Accessibility.Element) throws -> LazyMapCollection<LazyFilterSequence<LazyMapSequence<LazySequence<[[String: CFTypeRef]]>.Elements, Accessibility.Element?>>, Accessibility.Element> {
         try window.sections().lazy.compactMap { $0["SectionObject"].flatMap { Accessibility.Element(erased: $0) } }
     }
 
-    private static func getConversationList(window: Accessibility.Element, useFastPath: Bool) -> Accessibility.Element? {
-        if useFastPath, let cl = try? getSectionObjects(window: window).first(where: { (try? $0.identifier()) == "ConversationList" }) { return cl }
+    private static func sectionObject(withID id: String, in window: Accessibility.Element) -> Accessibility.Element? {
+        try? getSectionObjects(window: window).first(where: { (try? $0.identifier()) == id })
+    }
+
+    static func getConversationList(window: Accessibility.Element, useFastPath: Bool) -> Accessibility.Element? {
+        if useFastPath, let cl = sectionObject(withID: "ConversationList", in: window) { return cl }
         if let cl = window.recursivelyFindChild(withID: "ConversationList") { return cl }
         return nil
     }
 
-    private static func getCKConversationListCollectionView(window: Accessibility.Element) -> Accessibility.Element? {
+    static func getCKConversationListCollectionView(window: Accessibility.Element) -> Accessibility.Element? {
         window.recursivelyFindChild(withID: "CKConversationListCollectionView")
     }
 
@@ -267,7 +302,20 @@ final class MessagesAppElements {
         // note: doing these are unreliable
         // 1. detecting presence of AXSplitter
         // 2. using getConversationList with useFastPath=true
-        Self.getConversationList(window: window, useFastPath: false) != nil || Self.getCKConversationListCollectionView(window: window) != nil
+        // A ConversationList in the window's sections only counts when the list is inside this window (a
+        // non-main window's sections can point at the main window's list); otherwise search the tree.
+        Self.sectionConversationList(inside: window) != nil
+            || Self.getConversationList(window: window, useFastPath: false) != nil
+            || Self.getCKConversationListCollectionView(window: window) != nil
+    }
+
+    /// The window's ConversationList section, if it's in that window. ~3 ms, vs ~9 ms for the tree search.
+    static func sectionConversationList(inside window: Accessibility.Element) -> Accessibility.Element? {
+        guard let list = sectionObject(withID: "ConversationList", in: window),
+              let listWindow = try? list.attribute(Accessibility.Names.AttributeName<Accessibility.Element>(kAXWindowAttribute))(),
+              listWindow == window
+        else { return nil }
+        return list
     }
 
     func getMainWindow() -> Accessibility.Element? { // takes ~24ms
@@ -373,7 +421,7 @@ final class MessagesAppElements {
     private func dumpAndLogApplicationTree() throws {
         var buffer = ""
         // 10 should be plenty
-        try app.dumpXML(to: &buffer, maxDepth: 10, excludingPII: true, includeActions: false, includeSections: true)
+        try app.dumpXML(to: &buffer, maxDepth: 10, excludingPII: true, includeActions: false, includeSections: true, adaptiveDroppedAttributeRetry: true)
         log.info("\(buffer)")
     }
 
@@ -438,22 +486,25 @@ final class MessagesAppElements {
         }
     }
 
+    private static func isReplyTranscriptView(_ el: Accessibility.Element) -> Bool {
+        // alternative: (localizedDescription == "Messages" when main transcript)
+        (try? el.localizedDescription()) == LocalizedStrings.replyTranscript
+        /*
+         when it's replyTranscript/overlay=true, linkedElements.count == 1 (the sole linked element is messageBodyField),
+         BUT only when it's not a compose cell
+         so we are NOT using this: (try? el.linkedElements.count()) ?? 0 == 0
+         */
+    }
+
+    private static func isTranscriptView(_ el: Accessibility.Element, replyTranscript: Bool) -> Bool {
+        (try? el.identifier()) == "TranscriptCollectionView" && isReplyTranscriptView(el) == replyTranscript
+    }
+
     private func getTranscriptView(replyTranscript: Bool) async throws -> Accessibility.Element {
         let startTime = Date()
         defer { log.debug("getTranscriptView(replyTranscript: \(replyTranscript)) took \(startTime.timeIntervalSinceNow * -1000)ms") }
 
-        func isReplyTranscriptView(_ el: Accessibility.Element) -> Bool {
-            // alternative: (localizedDescription == "Messages" when main transcript)
-            (try? el.localizedDescription()) == LocalizedStrings.replyTranscript
-            /*
-             when it's replyTranscript/overlay=true, linkedElements.count == 1 (the sole linked element is messageBodyField),
-             BUT only when it's not a compose cell
-             so we are NOT using this: (try? el.linkedElements.count()) ?? 0 == 0
-             */
-        }
-        let predicate = { (el: Accessibility.Element) -> Bool in
-            (try? el.identifier()) == "TranscriptCollectionView" && isReplyTranscriptView(el) == replyTranscript
-        }
+        let predicate = { (el: Accessibility.Element) in Self.isTranscriptView(el, replyTranscript: replyTranscript) }
         // takes ~19ms
         let window = try await mainWindow
         // takes ~8ms
@@ -465,6 +516,31 @@ final class MessagesAppElements {
     var transcriptView: Accessibility.Element {
         get async throws {
             try await getTranscriptView(replyTranscript: false)
+        }
+    }
+
+    /// `replyTranscriptView` if the reply overlay is open, else nil. One pass over the window's sections
+    /// returns the reply transcript when it's there, as `replyTranscriptView`'s first step would, or nil as
+    /// soon as the body field shows a compose placeholder, which means the overlay is closed (as
+    /// `closeReplyTranscriptViewAndWait` assumes). Only when neither is conclusive does it search the
+    /// window's tree, which costs ~30 ms when there's nothing to find.
+    var openReplyTranscriptView: Accessibility.Element? {
+        get async {
+            guard let window = try? await mainWindow else { return nil }
+            let sections = (try? Self.getSectionObjects(window: window)).map(Array.init) ?? []
+            for section in sections {
+                switch try? section.identifier() {
+                case "TranscriptCollectionView":
+                    if Self.isReplyTranscriptView(section) { return section }
+                case "messageBodyField":
+                    if let placeholder = try? section.placeholderValue(), LocalizedStrings.composePlaceholders.contains(placeholder) {
+                        return nil
+                    }
+                default:
+                    break
+                }
+            }
+            return window.recursiveChildren().lazy.first { Self.isTranscriptView($0, replyTranscript: true) }
         }
     }
 
@@ -513,8 +589,10 @@ final class MessagesAppElements {
         get async throws {
             try await find("iOSContentGroup") {
                 let window = try await mainWindow
-                return try window.children()
-                    .first(where: { (try? $0.subrole()) == "iOSContentGroup" && (try? $0.role()) == NSAccessibility.Role.group.rawValue })
+                return try window.children().first(where: {
+                    let (subrole, role) = (try? $0.fetchOptional(\.subrole, \.role)) ?? (nil, nil)
+                    return subrole == "iOSContentGroup" && role == NSAccessibility.Role.group.rawValue
+                })
             }
         }
     }
@@ -542,7 +620,8 @@ final class MessagesAppElements {
             // find element with class name `ChatKit.TapbackPickerEmojiTailView`
             // its localizedDescription is "Add custom emoji reaction", but it's likely different for non-en_US locales
             let elem = try (try? await iOSContentGroupFirstChild)?.children().first {
-                (try? $0.identifier()) == nil && (try? $0.role()) == "AXButton"
+                let (identifier, role) = (try? $0.fetchOptional(\.identifier, \.role)) ?? (nil, nil)
+                return identifier == nil && role == "AXButton"
             }
             return try elem.orThrow(ErrorMessage("couldn't find button to add custom emoji reaction"))
         }
@@ -673,9 +752,9 @@ final class MessagesAppElements {
                 try await self.find("alertSheetDeleteButton") {
                     let sheet = try await self.alertSheet
                     return try sheet.children().first {
-                        guard (try? $0.role()) == Accessibility.Role.button else { return false }
-                        let label = (try? $0.title())?.nonEmpty ?? (try? $0.localizedDescription())
-                        return label == LocalizedStrings.delete
+                        let (role, title, description) = (try? $0.fetchOptional(\.role, \.title, \.localizedDescription)) ?? (nil, nil, nil)
+                        guard role == Accessibility.Role.button else { return false }
+                        return (title?.nonEmpty ?? description) == LocalizedStrings.delete
                     }
                 }
             }
@@ -690,8 +769,9 @@ final class MessagesAppElements {
             let cells = try Self.threadActivityCells(in: transcriptView)
             return try cells.lazy.reversed().compactMap {
                 guard let child = try? $0.children[0],
-                      (try? child.role()) == Accessibility.Role.button,
-                      (try? child.localizedDescription()) == LocalizedStrings.notifyAnyway else {
+                      let (role, description) = try? child.fetchOptional(\.role, \.localizedDescription),
+                      role == Accessibility.Role.button,
+                      description == LocalizedStrings.notifyAnyway else {
                     return nil
                 }
                 return child

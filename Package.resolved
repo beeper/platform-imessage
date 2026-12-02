@@ -1,13 +1,13 @@
 {
-  "originHash" : "3418ddb08fd482a5c3be5becb6ba9d4fb69ca3c1e0a9d08a08b72d75a9ff7ac5",
+  "originHash" : "beb1576f8f65bccb9fa313c9ccbd0408ac0e5ab3a65e9ea7aa4bf138520841a4",
   "pins" : [
     {
       "identity" : "betterswiftax",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/beeper/BetterSwiftAX.git",
       "state" : {
-        "revision" : "f036ed42c73a87010f63fb3acc981542eca8f214",
-        "version" : "0.3.0"
+        "revision" : "b329f6fd8b52c8fc15caec26d406526af24d294f",
+        "version" : "0.5.0"
       }
     },
     {

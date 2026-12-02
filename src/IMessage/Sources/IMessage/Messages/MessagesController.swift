@@ -862,23 +862,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             if messageCell.axOffset == 0 {
                 targetCell = selected
             } else {
-                let containerCell = try selected.parent()
-                let containerFrame = try containerCell.frame()
-                let containerCells = try MessagesAppElements.messageContainerCells(
-                    in: transcript
-                )
-
-                guard let idx: Int = containerCells.firstIndex(where: { (try? $0.frame()) == containerFrame }) else {
-                    throw ErrorMessage("Could not find target message cell")
-                }
-
-                let targetIndex: Int = (idx - messageCell.axOffset)
-
-                guard targetIndex >= 0, targetIndex < containerCells.count else {
-                    throw ErrorMessage("Desired index \(targetIndex) is out of bounds (array count: \(containerCells.count))")
-                }
-
-                targetCell = try containerCells[targetIndex].children[0]
+                targetCell = try MessagesAppElements.messageCell(atOffset: messageCell.axOffset, from: selected, in: transcript)
             }
 
             if let cellRole = messageCell.cellRole, let role = try? targetCell.role() {
@@ -1331,7 +1315,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
     @discardableResult
     private func closeReplyTranscriptView() async throws -> Bool {
-        guard let rtv = try? await elements.replyTranscriptView else { return false }
+        guard let rtv = await elements.openReplyTranscriptView else { return false }
         log.debug("calling replyTranscriptView.cancel()")
         try rtv.cancel()
         return true
@@ -1622,8 +1606,12 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         let startTime = Date()
         defer { log.debug("activityObservation took \(startTime.timeIntervalSinceNow * -1000)ms") }
         #endif
-        guard let transcript = try? await elements.transcriptView,
-              let cellsToCheck = try? MessagesAppElements.threadActivityCells(in: transcript),
+        guard let transcript = try? await elements.transcriptView else { return .unknown }
+        return Self.activityObservation(in: transcript)
+    }
+
+    static func activityObservation(in transcript: Accessibility.Element) -> ThreadActivityObservation {
+        guard let cellsToCheck = try? MessagesAppElements.threadActivityCells(in: transcript),
               !cellsToCheck.isEmpty else {
             return .unknown
         }
@@ -1633,8 +1621,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             guard isMontereyOrUp else { return nil }
             for elt in cellsToCheck.reversed() {
                 guard let child = try? elt.children[0] else { continue }
-                let childRole = try? child.role()
-                let childDescription = try? child.localizedDescription()
+                let (childRole, childDescription) = (try? child.fetchOptional(\.role, \.localizedDescription)) ?? (nil, nil)
                 if childRole == Accessibility.Role.button,
                    childDescription == LocalizedStrings.notifyAnyway {
                     return .dndCanNotify
@@ -1648,15 +1635,16 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             return nil
         }()
         let isTyping = cellsToCheck.contains { elt in
-            let childCount = try? elt.children.count()
             // kabir: children can briefly be 0 for newly sent messages as well, so that by itself isn't a good enough heuristic
+            // Most cells have children, so the cheap count rules them out before anything else is read.
+            let childCount = try? elt.children.count()
             if childCount != 0 { return false }
-            let description = try? elt.localizedDescription()
+            let (description, roleDescription) = (try? elt.fetchOptional(\.localizedDescription, \.roleDescription)) ?? (nil, nil)
             if description == LocalizedStrings.contactTyping { return true }
             if let description,
                LocalizedStrings.contactWithNameTypingFormat?.matches(description) == true { return true }
             // kb: the following return statement should probably be removed but i haven't tested on Big Sur to Ventura 13.2 so keeping just in case
-            return (try? elt.roleDescription().isEmpty) != false
+            return roleDescription?.isEmpty != false
         }
         return ThreadActivityObservation(
             activityType: isTyping ? .typing : .none,

@@ -39,9 +39,14 @@ var products: [Product] = [
     .executable(name: "IMDatabaseTestBench", targets: ["IMDatabaseTestBench"]),
 ]
 
+// Point at a local BetterSwiftAX checkout (e.g. for `scripts/ax-bench --ref`). Its directory must be named BetterSwiftAX.
+let betterSwiftAXDependency: Package.Dependency = Context.environment["IMESSAGE_BETTERSWIFTAX_PATH"]
+    .map { .package(path: $0) }
+    ?? .package(url: "https://github.com/beeper/BetterSwiftAX.git", from: "0.5.0")
+
 var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/sindresorhus/ExceptionCatcher", from: "2.0.1"),
-    .package(url: "https://github.com/beeper/BetterSwiftAX.git", from: "0.3.0"),
+    betterSwiftAXDependency,
     .package(url: "https://github.com/apple/swift-log.git", from: "1.0.0"),
     .package(url: "https://github.com/apple/swift-collections.git", from: "1.2.0"),
     .package(url: "https://github.com/apple/swift-async-algorithms", from: "1.0.0"),
