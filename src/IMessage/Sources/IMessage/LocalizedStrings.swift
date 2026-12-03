@@ -4,6 +4,7 @@ public enum LocalizedStrings {
     private static let chatKitFramework = Bundle(path: "/System/iOSSupport/System/Library/PrivateFrameworks/ChatKit.framework")!
     private static let chatKitFrameworkAxBundle = Bundle(path: "/System/iOSSupport/System/Library/AccessibilityBundles/ChatKitFramework.axbundle")!
     private static let notificationCenterApp = Bundle(path: "/System/Library/CoreServices/NotificationCenter.app")!
+    private static let imSharedUtilitiesFramework = Bundle(path: "/System/iOSSupport/System/Library/PrivateFrameworks/IMSharedUtilities.framework")!
 
     public static let accessibilityPermissionLabel: String = {
         let fallback = "Accessibility"
@@ -49,6 +50,14 @@ public enum LocalizedStrings {
 
     private static let chatString = strings(in: chatKitFramework, table: "ChatKit", languages: messagesLanguages)
     private static let accessibilityString = strings(in: chatKitFrameworkAxBundle, table: "Accessibility", languages: messagesLanguages)
+
+    private static func participantListString(_ key: String, fallback: String) -> String {
+        strings(in: imSharedUtilitiesFramework, table: "IMSharedUtilities", languages: messagesLanguages, value: fallback)(key)
+    }
+
+    static let participantListFirstItem = participantListString("PARTICIPANT_ADDRESS_FIRST_ITEM", fallback: "%@")
+    static let participantListNonFinalItem = participantListString("PARTICIPANT_ADDRESS_NON_FINAL_ITEM", fallback: ", %@")
+    static let participantListFinalItem = participantListString("PARTICIPANT_ADDRESS_FINAL_ITEM", fallback: " & %@")
 
     static let imessage = chatString("MADRID")
     static let textMessage = chatString("TEXT_MESSAGE")
