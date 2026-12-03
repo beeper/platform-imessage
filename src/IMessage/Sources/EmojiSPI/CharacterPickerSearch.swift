@@ -25,7 +25,7 @@ public struct CharacterPickerSearch {
             .compactMap { query -> (String, Int)? in
                 let results = try CPKDefaultDataSource.query(query)
                 guard !results.isEmpty,
-                      let position = results.firstIndex(where: { $0.first?.withoutVariantSelectors == emoji.withoutVariantSelectors })
+                      let position = results.firstIndex(where: emoji.matches)
                 else { return nil }
                 return (query, position)
             }
@@ -41,7 +41,7 @@ public struct CharacterPickerSearch {
     }
 
     public func matches(_ result: String) -> Bool {
-        result.first?.withoutVariantSelectors == emoji.withoutVariantSelectors
+        emoji.matches(result)
     }
 
     public enum Error: Swift.Error, Hashable {
@@ -52,6 +52,10 @@ public struct CharacterPickerSearch {
 }
 
 private extension Character {
+    func matches(_ result: String) -> Bool {
+        result.first?.withoutVariantSelectors == withoutVariantSelectors
+    }
+
     var withoutVariantSelectors: Character {
         // U+FE0F = "emoji variant, please"
         // U+FE0E = "text variant, please"

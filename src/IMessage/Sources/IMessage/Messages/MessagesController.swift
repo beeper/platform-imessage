@@ -915,8 +915,13 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             throw error
                         }
                         try searchField.value(assign: search.query)
-                        _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
-                            try await elements.characterPickerSearchResult(search)
+                        do {
+                            _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
+                                try await elements.characterPickerSearchResult(search)
+                            }
+                        } catch {
+                            try? await elements.characterPickerPopover.cancel()
+                            throw ReactionSearchError(emoji: emoji, underlying: error)
                         }
                         // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
                         try keyPresser.downArrow()
@@ -926,7 +931,6 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                         for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
                         for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
                         try await Task.sleep(forTimeInterval: 0.1) // wait for selection
-                        _ = try await elements.characterPickerSearchResult(search)
                         try keyPresser.return() // select
                         if supportsSkinToneVariants {
                             try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
