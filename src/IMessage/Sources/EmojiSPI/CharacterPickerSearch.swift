@@ -40,6 +40,10 @@ public struct CharacterPickerSearch {
         (query, position) = firstSuceedingQuery
     }
 
+    public func matches(_ result: String) -> Bool {
+        result.first?.withoutVariantSelectors == emoji.withoutVariantSelectors
+    }
+
     public enum Error: Swift.Error, Hashable {
         case noLocalizedName
         case noEmojiSearchEngine

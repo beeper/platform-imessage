@@ -1,5 +1,6 @@
 import AppKit
 import AccessibilityControl
+import EmojiSPI
 import IMessageCore
 import Logging
 import WindowControl
@@ -627,17 +628,20 @@ final class MessagesAppElements {
         }
     }
 
-    // TODO: leverage to implement sticker avoidance (DESK-7141)
-    #if false
-    var customEmojiPopoverCharacters: [Accessibility.Element] {
-        get throws {
-            let popover = try characterPickerPopover
+    func characterPickerSearchResult(_ search: CharacterPickerSearch) async throws -> Accessibility.Element {
+        try await find("characterPickerSearchResult") {
+            let popover = try await characterPickerPopover
             // the CPKCharactersTableView within NSScrollView (within _NSPopoverWindow)
-            let table = try popover.recursiveChildren().lazy.first(where: { (try? $0.subrole() == "table") ?? false })
+            let table = try popover.recursiveChildren().lazy.first(where: { (try? $0.role()) == Accessibility.Role.table })
                 .orThrow(ErrorMessage("couldn't find table view containing emoji results"))
+            let rows = try table.rows()
+            guard rows.count == 1,
+                  let result = rows[0].recursiveChildren().lazy.filter({ (try? $0.role()) == Accessibility.Role.unknown }).dropFirst(search.position).first,
+                  (try? result.localizedDescription()).map(search.matches) == true
+            else { return nil }
+            return result
         }
     }
-    #endif
 
     /// CharacterPalette's popover is detached from Messages' AX tree on macOS Tahoe+.
     var characterPickerPopover: Accessibility.Element {
