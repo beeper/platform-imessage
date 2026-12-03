@@ -85,6 +85,10 @@ struct Mapper {
             editInfo: editInfo
         ).filter(shouldKeepMessage)
 
+        if let richCardMessage = richCardMessage(partialMessage: partialMessage, attachments: attachments) {
+            messages = [richCardMessage]
+        }
+
         if messages.isEmpty,
            let placeholder = unsupportedBalloonPlaceholder(
             partialMessage: partialMessage,
