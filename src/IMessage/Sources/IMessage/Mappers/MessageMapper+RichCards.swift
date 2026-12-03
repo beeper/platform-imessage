@@ -2,7 +2,6 @@ import Foundation
 import IMDatabase
 import PlatformSDK
 
-private let richCardPlaceholderCharacter = "\u{fffe}"
 private let richCardsAttributeName = "__kIMRichCardsAttributeName"
 private let urlToTransferMapAttributeName = "__kIMUrlToTransferMapAttributeName"
 private let chipListAttributeName = "__kIMChipListAttributeName"
@@ -55,7 +54,9 @@ extension Mapper {
                 guard let chip = chip["chip"] as? [String: Any],
                       let label = (chip["suggestion"] as? [String: Any])?["displayText"] as? String,
                       let url = (chip["action"] as? [String: Any])?["url"] as? String,
-                      !buttons.contains(where: { $0.label == label }) else {
+                      let scheme = URL(string: url)?.scheme?.lowercased(),
+                      scheme == "https" || scheme == "http",
+                      !buttons.contains(where: { $0.label == label && $0.linkURL == url }) else {
                     continue
                 }
                 buttons.append(PlatformSDK.MessageButton(label: label, linkURL: url))
@@ -64,11 +65,11 @@ extension Mapper {
 
         let cardAttachments = mediaTransferGUIDs.compactMap { guid in attachments.first { $0.id == guid } }
         var message = partialMessage
-        message.text = text
+        message.text = text.isEmpty ? nil : text
         message.textAttributes = entities.isEmpty ? nil : PlatformSDK.TextAttributes(entities: entities)
         message.attachments = cardAttachments.isEmpty ? attachments : cardAttachments
         message.buttons = buttons.isEmpty ? nil : buttons
-        guard !text.isEmpty || message.attachments?.isEmpty == false else {
+        guard message.text != nil || message.attachments?.isEmpty == false || message.buttons != nil else {
             return nil
         }
         return message

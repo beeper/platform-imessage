@@ -94,6 +94,7 @@ extension Mapper {
         }
 
         let text = existingText + String(fragment.text).replacingOccurrences(of: imessageExtensionCharacter, with: "")
+            .replacingOccurrences(of: richCardPlaceholderCharacter, with: "")
         var attributesForPart = existingAttributes
         if let entity = mapTextEntity(fragment.attributes, from: from, to: end) {
             var entities = attributesForPart?.entities ?? []
