@@ -920,7 +920,8 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                                 try await elements.characterPickerSearchResult(search)
                             }
                         } catch {
-                            try? await elements.characterPickerPopover.cancel()
+                            try? searchField.value(assign: "")
+                            try? keyPresser.escape()
                             throw ReactionSearchError(emoji: emoji, underlying: error)
                         }
                         // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
