@@ -13,6 +13,7 @@ import imessage, { type NativePlatformAPI } from './IMessage/lib'
 import { makeJSONPersistence, Persistence } from './persistence'
 import { appleDateToMillisSinceEpoch, makeAppleDate } from './time'
 import { parseSwiftMessageAPIJSON, reviveSwiftMessageAPIValue } from './swift-json'
+import { XVideoResolver } from './x-video'
 
 imessage.isLoggingEnabled = texts.isLoggingEnabled
 
@@ -46,11 +47,25 @@ export default class AppleiMessage implements PlatformAPI {
 
   private onEvent: OnServerEventCallback | undefined
 
+  private rawOnEvent: OnServerEventCallback | undefined
+
+  private xVideoResolver = new XVideoResolver()
+
   private pendingThreadWrites = new Map<ThreadID, Set<Promise<unknown>>>()
 
   private eventWatchingStarted = false
 
   private eventWatchingStartInFlight?: Promise<void>
+
+  private emitXVideoMessageUpdate = (threadID: ThreadID, patch: Partial<Message> & { id: MessageID }) => {
+    this.rawOnEvent?.([{
+      type: ServerEventType.STATE_SYNC,
+      objectName: 'message',
+      mutationType: 'update',
+      entries: [patch],
+      objectIDs: { threadID },
+    }])
+  }
 
   private applyPersistedThreadState(thread: Thread): Thread {
     const archive = this.persistence?.getThreadProp(thread.id, 'archive')
@@ -65,11 +80,25 @@ export default class AppleiMessage implements PlatformAPI {
 
     return {
       ...thread,
-      messages: thread.messages && { ...thread.messages, items: this.applyPersistedTranscriptions(thread.id, thread.messages.items) },
+      messages: thread.messages && {
+        ...thread.messages,
+        items: this.xVideoResolver.enrichMessagesSynchronously(this.applyPersistedTranscriptions(thread.id, thread.messages.items)),
+      },
       extra,
       reminder,
       isPinned: this.persistence?.getThreadProp(thread.id, 'pin') === true,
       isLowPriority: this.persistence?.getThreadProp(thread.id, 'lowPriority') === true,
+    }
+  }
+
+  private enrichThreadXVideos(thread: Thread): Thread {
+    if (!thread.messages?.items?.length) return thread
+    return {
+      ...thread,
+      messages: {
+        ...thread.messages,
+        items: this.xVideoResolver.enrichEventEntries(thread.id, thread.messages.items, false, this.emitXVideoMessageUpdate),
+      },
     }
   }
 
@@ -95,6 +124,58 @@ export default class AppleiMessage implements PlatformAPI {
       ...event,
       entries: event.entries.map(entry => (typeof entry === 'object' && 'attachments' in entry ? this.applyPersistedTranscription(threadID, entry as Message) : entry)),
     } as ServerEvent
+  }
+
+  private enrichEventWithXVideos(event: ServerEvent): ServerEvent {
+    if (event.type !== ServerEventType.STATE_SYNC) return event
+    if (event.objectName === 'thread') {
+      if (event.mutationType === 'delete') {
+        event.entries.forEach(threadID => this.xVideoResolver.invalidateThread(threadID))
+        return event
+      }
+      if (event.mutationType === 'upsert') {
+        return {
+          ...event,
+          entries: event.entries.map(entry => {
+            if (!entry || typeof entry !== 'object') return entry
+            const thread = entry as Thread
+            return thread.messages?.items?.length
+              ? {
+                ...thread,
+                messages: {
+                  ...thread.messages,
+                  items: this.xVideoResolver.enrichEventEntries(thread.id, thread.messages.items, false, this.emitXVideoMessageUpdate),
+                },
+              }
+              : thread
+          }),
+        } as ServerEvent
+      }
+      return event
+    }
+    if (event.objectName !== 'message') return event
+    const { threadID } = event.objectIDs
+    if (!threadID) return event
+    if (event.mutationType === 'delete') {
+      event.entries.forEach(messageID => this.xVideoResolver.invalidateMessage(threadID, messageID))
+      return event
+    }
+    if (event.mutationType === 'delete-all') {
+      this.xVideoResolver.invalidateThread(threadID)
+      return event
+    }
+    if (event.mutationType === 'upsert' || event.mutationType === 'update') {
+      return {
+        ...event,
+        entries: this.xVideoResolver.enrichEventEntries(
+          threadID,
+          event.entries as (Partial<Message> & { id: MessageID })[],
+          event.mutationType === 'update',
+          this.emitXVideoMessageUpdate,
+        ),
+      } as ServerEvent
+    }
+    return event
   }
 
   // eslint-disable-next-line class-methods-use-this
@@ -149,6 +230,7 @@ export default class AppleiMessage implements PlatformAPI {
     texts.log('imessage useSecondaryMessagesInstance', imessage.useSecondaryMessagesInstance)
     if (texts.IS_DEV) texts.log(`imsg: session: ${JSON.stringify(session, undefined, 2)}`)
     this.persistence = await makeJSONPersistence(path.join(userDataDirPath, 'platform-imessage.json'))
+    this.xVideoResolver.reset()
     this.swiftPlatformAPI ??= new imessage.PlatformAPI(this.accountID)
   }
 
@@ -156,10 +238,13 @@ export default class AppleiMessage implements PlatformAPI {
   serializeSession = () => ({})
 
   dispose = async () => {
+    this.xVideoResolver.dispose()
+    this.rawOnEvent = undefined
     await this.swiftPlatformAPI?.dispose()
   }
 
   subscribeToEvents = async (onEvent: OnServerEventCallback): Promise<void> => {
+    this.rawOnEvent = onEvent
     this.onEvent = (events: ServerEvent[]) => {
       const evs: ServerEvent[] = []
       events.forEach(event => {
@@ -169,7 +254,7 @@ export default class AppleiMessage implements PlatformAPI {
           if (event.type === ServerEventType.STATE_SYNC && event.objectName === 'thread' && event.mutationType === 'delete') {
             event.entries.forEach(threadID => this.persistence?.deleteThread(threadID))
           }
-          evs.push(this.applyPersistedTranscriptionsToEvent(reviveSwiftMessageAPIValue(event)))
+          evs.push(this.enrichEventWithXVideos(this.applyPersistedTranscriptionsToEvent(reviveSwiftMessageAPIValue(event))))
         }
       })
       onEvent(evs)
@@ -222,13 +307,13 @@ export default class AppleiMessage implements PlatformAPI {
   getThread = async (hashedThreadID: ThreadID) => {
     const swiftAPI = this.swiftPlatformAPI!
     const parsed = parseSwiftMessageAPIJSON<Thread | null>(await swiftAPI.getThread(hashedThreadID))
-    return parsed ? this.applyPersistedThreadState(parsed) : undefined
+    return parsed ? this.enrichThreadXVideos(this.applyPersistedThreadState(parsed)) : undefined
   }
 
   createThread = async (userIDs: string[], title?: string, message?: string) => {
     const swiftAPI = this.swiftPlatformAPI!
     const result = parseSwiftMessageAPIJSON<Thread | boolean>(await swiftAPI.createThread(userIDs, title, message))
-    return typeof result === 'object' ? this.applyPersistedThreadState(result) : result
+    return typeof result === 'object' ? this.enrichThreadXVideos(this.applyPersistedThreadState(result)) : result
   }
 
   // eslint-disable-next-line class-methods-use-this
@@ -273,7 +358,12 @@ export default class AppleiMessage implements PlatformAPI {
       hashedThreadID,
       pagination,
     ))
-    return { ...response, items: this.applyPersistedTranscriptions(hashedThreadID, response.items) }
+    const items = await this.xVideoResolver.enrichMessages(
+      hashedThreadID,
+      this.applyPersistedTranscriptions(hashedThreadID, response.items),
+      this.emitXVideoMessageUpdate,
+    )
+    return { ...response, items }
   }
 
   getMessage = async (hashedThreadID: ThreadID, messageID: MessageID) => {
@@ -282,7 +372,12 @@ export default class AppleiMessage implements PlatformAPI {
       hashedThreadID,
       messageID,
     ))
-    return parsed ? this.applyPersistedTranscription(hashedThreadID, parsed) : undefined
+    if (!parsed) return undefined
+    const [enriched] = await this.xVideoResolver.enrichMessages(
+      hashedThreadID,
+      [this.applyPersistedTranscription(hashedThreadID, parsed)],
+    )
+    return enriched
   }
 
   getOriginalObject = async (objName: 'thread' | 'message', objectID: ThreadID | MessageID): Promise<string> =>
@@ -298,9 +393,13 @@ export default class AppleiMessage implements PlatformAPI {
       pagination,
       undefined,
     ))
+    const items = await this.xVideoResolver.enrichMessages(
+      options?.threadID,
+      response.items.map(message => (message.threadID ? this.applyPersistedTranscription(message.threadID, message) : message)),
+    )
     return {
       ...response,
-      items: response.items.map(message => (message.threadID ? this.applyPersistedTranscription(message.threadID, message) : message)),
+      items,
     }
   }
 
@@ -345,7 +444,9 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   editMessage = async (hashedThreadID: ThreadID, messageID: MessageID, content: MessageContent) => {
+    this.xVideoResolver.invalidateMessage(hashedThreadID, messageID)
     await this.swiftPlatformAPI!.editMessage(hashedThreadID, messageID, content.text)
+    this.xVideoResolver.invalidateMessage(hashedThreadID, messageID)
     return true
   }
 
@@ -363,7 +464,9 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   deleteThread = async (hashedThreadID: ThreadID) => {
+    this.xVideoResolver.invalidateThread(hashedThreadID)
     await this.swiftPlatformAPI!.deleteThread(hashedThreadID)
+    this.xVideoResolver.invalidateThread(hashedThreadID)
     this.persistence?.deleteThread(hashedThreadID)
   }
 
@@ -383,7 +486,9 @@ export default class AppleiMessage implements PlatformAPI {
 
   deleteMessage = async (hashedThreadID: ThreadID, messageID: MessageID) => {
     const swiftAPI = this.swiftPlatformAPI!
+    this.xVideoResolver.invalidateMessage(hashedThreadID, messageID)
     await swiftAPI.deleteMessage(hashedThreadID, messageID)
+    this.xVideoResolver.invalidateMessage(hashedThreadID, messageID)
     this.persistence?.deleteTranscription(hashedThreadID, messageID)
   }
 
