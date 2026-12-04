@@ -2,7 +2,7 @@ import Foundation
 import IMessageCore
 import PlatformSDK
 
-private let nonFileVideoTypes: Set<String> = ["text/html", "application/x-mpegurl", "application/vnd.apple.mpegurl", "audio/mpegurl", "application/dash+xml"]
+private let nonFileVideoTypes: Set<String> = ["text/html", "application/x-mpegurl", "application/vnd.apple.mpegurl", "audio/mpegurl", "audio/x-mpegurl", "video/mpegurl", "application/dash+xml"]
 private let streamingPlaylistExtensions: Set<String> = ["m3u8", "mpd"]
 
 extension Mapper {
