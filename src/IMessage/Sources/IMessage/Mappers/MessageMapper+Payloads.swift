@@ -2,6 +2,9 @@ import Foundation
 import IMessageCore
 import PlatformSDK
 
+private let nonFileVideoTypes: Set<String> = ["text/html", "application/x-mpegurl", "application/vnd.apple.mpegurl", "audio/mpegurl", "application/dash+xml"]
+private let streamingPlaylistExtensions: Set<String> = ["m3u8", "mpd"]
+
 extension Mapper {
     func payloadData() -> Any? {
         guard let data = messageRow.payloadData else {
@@ -105,8 +108,9 @@ extension Mapper {
         }
         return videos.array("NS.objects").compactMap { video -> PlatformSDK.Attachment? in
             guard let video = video as? JSONObject,
-                  video.string("type") != "text/html",
+                  !nonFileVideoTypes.contains(video.string("type")?.lowercased() ?? ""),
                   let srcURL = relativeURL(video["URL"]),
+                  !streamingPlaylistExtensions.contains(URL(string: srcURL)?.pathExtension.lowercased() ?? ""),
                   let size = parseSize(video.string("size")) else {
                 return nil
             }
