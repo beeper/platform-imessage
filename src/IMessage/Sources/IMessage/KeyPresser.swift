@@ -68,6 +68,10 @@ class KeyPresser {
         try press(key: CGKeyCode(kVK_Return), onMainThread: onMainThread)
     }
 
+    func escape(onMainThread: Bool = false) throws {
+        try press(key: CGKeyCode(kVK_Escape), onMainThread: onMainThread)
+    }
+
     func downArrow(onMainThread: Bool = false) throws {
         try press(key: CGKeyCode(kVK_DownArrow), onMainThread: onMainThread)
     }
