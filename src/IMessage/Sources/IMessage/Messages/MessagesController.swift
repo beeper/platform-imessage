@@ -337,9 +337,28 @@ final class MessagesController {
         guard recordedBeforeOpening else { return true }
         let now = await currentSelection()
         guard let labels else { return now.rowLabel == nil || now.rowLabel == now.windowTitle }
-        return [now.windowTitle, now.rowLabel, now.rowName].contains { name in
+        let namesMatch = [now.windowTitle, now.rowLabel, now.rowName].contains { name in
             name.map { selection(ConversationSelection(rowLabel: $0, windowTitle: $0), matches: labels) } == true
         }
+        return namesMatch || showsOneConversation(now)
+    }
+
+    private func showsOneConversation(_ selection: ConversationSelection) -> Bool {
+        guard !selection.isComposing, let windowTitle = selection.windowTitle,
+              !windowTitle.isEmpty, windowTitle != Self.messagesAppName
+        else { return false }
+        return selection.rowLabel == nil || selection.rowLabel == windowTitle || selection.rowName == windowTitle
+    }
+
+    private func logSelectionMismatch(threadID: String, labels: Set<String>, recordedBeforeOpening: Bool) async {
+        let now = await currentSelection()
+        let titleKind = switch now.windowTitle {
+        case nil: "none"
+        case "": "empty"
+        case Self.messagesAppName: "app name"
+        default: "chat"
+        }
+        log.error("Messages didn't switch to the chat: title predicted=\(now.windowTitle.map(labels.contains) ?? false) selection matches=\(selection(now, matches: labels)) last selected=\(messagesRecordsSelection(of: threadID)) recorded before opening=\(recordedBeforeOpening) title=\(titleKind) row=\(now.rowLabel != nil) row names title=\(now.rowLabel == now.windowTitle || now.rowName == now.windowTitle) composing=\(now.isComposing)")
     }
 
     private func waitForSelection(
@@ -386,7 +405,10 @@ final class MessagesController {
 
         if let threadLabels {
             if await !messagesSelected(threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening) {
-                guard reopening else { throw ErrorMessage("Messages didn't switch to the chat") }
+                guard reopening else {
+                    await logSelectionMismatch(threadID: threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening)
+                    throw ErrorMessage("Messages didn't switch to the chat")
+                }
                 log.warning("Messages didn't select the chat, reopening it by chat id")
                 openedAt = Date()
                 try await openDeepLink(try MessagesDeepLink(existingThreadID: threadID))
@@ -394,8 +416,7 @@ final class MessagesController {
                     return try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
                 }
                 guard await messagesSelected(threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening) else {
-                    let now = await currentSelection()
-                    log.error("Messages didn't switch to the chat: title predicted=\(now.windowTitle.map(threadLabels.contains) ?? false) selection matches=\(selection(now, matches: threadLabels)) last selected=\(messagesRecordsSelection(of: threadID)) recorded before opening=\(recordedBeforeOpening)")
+                    await logSelectionMismatch(threadID: threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening)
                     throw ErrorMessage("Messages didn't switch to the chat")
                 }
             }
