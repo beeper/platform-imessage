@@ -465,8 +465,7 @@ extension EventWatcher {
         for row in messageRows {
             switch pendingMessageHydrationCandidates[row.rowID]?.kind {
             case .linkPreview:
-                if row.payloadData?.isEmpty == false,
-                   transferStates[row.rowID]?.contains(where: \.isTransferring) != true {
+                if row.payloadData?.isEmpty == false {
                     hydratableRows.append(row)
                 }
             case .attachmentLoad:
@@ -517,6 +516,15 @@ extension EventWatcher {
                 wasEdited: false,
                 isHydrationUpdate: true
             ))
+            if candidate.kind == .linkPreview,
+               transferStates[row.rowID]?.contains(where: \.isTransferring) == true {
+                pendingMessageHydrationCandidates[row.rowID] = PendingMessageHydrationCandidate(
+                    firstSeen: candidate.firstSeen,
+                    chatGUID: candidate.chatGUID,
+                    kind: .attachmentLoad
+                )
+                continue
+            }
             // Keep the candidate pending until its hydration event is sent
             // (commitPendingSends); a send failure then retries it next tick.
             messageHydrationRowIDsAwaitingSendCommit.append(row.rowID)
@@ -595,7 +603,8 @@ extension EventWatcher {
     //    local fetch finishes; incoming rows can arrive as a placeholder (or with
     //    no payload) and get the sender's follow-up payload a few seconds later.
     //    Tracked for URL balloon rows in both directions. Resolved when a preview
-    //    surfaces and none of its payload attachments are still transferring.
+    //    surfaces; if its payload attachments are still transferring, the row
+    //    stays pending as an attachment load so the image follows.
     //  - Attachment load: an attachment row starts at a transferring state and
     //    flips to `finished` once the file lands. Tracked for ANY direction
     //    (incoming downloads and outgoing uploads alike) whenever a mapped
@@ -608,10 +617,9 @@ extension EventWatcher {
     //    flips `balloon_bundle_id`/`transfer_state` without bumping those columns,
     //    or the watcher restarts between insert and hydration, the follow-up is
     //    missed.
-    //  - A link-preview candidate is dropped on the first surfaced preview, so a
-    //    richer preview that adds attachments after the link metadata is missed
-    //    unless an earlier emitted state already carried those attachments as
-    //    `loading`.
+    //  - A link-preview candidate is dropped once a preview surfaces with no
+    //    attachment transferring, so attachments joined to the row after that
+    //    are missed.
     //  - A terminally-failed attachment is dropped silently: we stop polling but
     //    don't emit a corrective event, so the last-sent `loading` state sticks in
     //    the consumer (tracked separately — surface a failed attachment state).
