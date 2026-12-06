@@ -452,16 +452,21 @@ extension EventWatcher {
         // attachment finished graduate to the payload pass; terminally-failed (or
         // attachment-less) rows are dropped now since they'll never resolve;
         // still-transferring rows stay pending.
-        let attachmentLoadMessageRowIDs = messageRows.compactMap { row in
-            pendingMessageHydrationCandidates[row.rowID]?.kind == .attachmentLoad ? row.rowID : nil
+        let payloadLandedMessageRowIDs = messageRows.compactMap { row in
+            switch pendingMessageHydrationCandidates[row.rowID]?.kind {
+            case .attachmentLoad: row.rowID
+            case .linkPreview: row.payloadData?.isEmpty == false ? row.rowID : nil
+            case nil: nil
+            }
         }
-        let transferStates = try attachmentTransferStates(forMessageRowIDs: attachmentLoadMessageRowIDs)
+        let transferStates = try attachmentTransferStates(forMessageRowIDs: payloadLandedMessageRowIDs)
 
         var hydratableRows: [MappedMessageRow] = []
         for row in messageRows {
             switch pendingMessageHydrationCandidates[row.rowID]?.kind {
             case .linkPreview:
-                if row.payloadData?.isEmpty == false {
+                if row.payloadData?.isEmpty == false,
+                   transferStates[row.rowID]?.contains(where: \.isTransferring) != true {
                     hydratableRows.append(row)
                 }
             case .attachmentLoad:
@@ -586,9 +591,11 @@ extension EventWatcher {
     // the row and emit a follow-up `isHydrationUpdate` once it lands. Two kinds:
     //
     //  - Link preview: Messages writes the row, then populates `payload_data`
-    //    with the rich preview a moment later. Tracked for OUTGOING URL rows only
-    //    (`isFromMe == 1`, URL balloon) — incoming messages arrive with the
-    //    sender's preview already embedded. Resolved when a preview surfaces.
+    //    with the rich preview a moment later. Outgoing rows get it once the
+    //    local fetch finishes; incoming rows can arrive as a placeholder (or with
+    //    no payload) and get the sender's follow-up payload a few seconds later.
+    //    Tracked for URL balloon rows in both directions. Resolved when a preview
+    //    surfaces and none of its payload attachments are still transferring.
     //  - Attachment load: an attachment row starts at a transferring state and
     //    flips to `finished` once the file lands. Tracked for ANY direction
     //    (incoming downloads and outgoing uploads alike) whenever a mapped
@@ -623,7 +630,6 @@ extension EventWatcher {
 
             let mappedMessages = mappedMessagesByRowID[row.rowID] ?? []
             if change.isNew,
-               row.isFromMe == 1,
                row.balloonBundleID == BalloonBundleKind.url.rawValue,
                !Self.mappedMessagesContainPreview(mappedMessages) {
                 rememberPendingMessageHydrationCandidate(
