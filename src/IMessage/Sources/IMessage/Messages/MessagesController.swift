@@ -70,6 +70,8 @@ private enum ConveyorEvent {
 
 // external API is thread safe
 final class MessagesController {
+    private static let promptedForMissingAccessibility = Protected(false)
+
     private let app: NSRunningApplication
     let elements: MessagesAppElements
 
@@ -442,8 +444,18 @@ final class MessagesController {
     init(windowCoordinator suppliedCoordinator: WindowCoordinator? = nil, reportErrorMessage: @escaping (_ txt: String) -> Void) async throws {
         self.reportErrorMessage = reportErrorMessage
         guard Accessibility.isTrusted() else {
+            let shouldPrompt = Self.promptedForMissingAccessibility.withLock { prompted in
+                let shouldPrompt = !prompted
+                prompted = true
+                return shouldPrompt
+            }
+            if shouldPrompt {
+                log.warning("\(LocalizedStrings.accessibilityPermissionLabel) permission is missing, asking macOS to prompt")
+                _ = Accessibility.isTrusted(shouldPrompt: true)
+            }
             throw ErrorMessage("Beeper does not have \(LocalizedStrings.accessibilityPermissionLabel) permission")
         }
+        Self.promptedForMissingAccessibility.withLock { $0 = false }
 
         let coordinator = try suppliedCoordinator ?? getBestWindowCoordinator()
         windowCoordinator = coordinator
