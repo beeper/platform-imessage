@@ -441,7 +441,7 @@ final class MessagesController {
 
     init(windowCoordinator suppliedCoordinator: WindowCoordinator? = nil, reportErrorMessage: @escaping (_ txt: String) -> Void) async throws {
         self.reportErrorMessage = reportErrorMessage
-        guard Accessibility.isTrusted() else {
+        guard MacPermissions.isAccessibilityTrustedPromptingOncePerLoss() else {
             throw ErrorMessage("Beeper does not have \(LocalizedStrings.accessibilityPermissionLabel) permission")
         }
 
