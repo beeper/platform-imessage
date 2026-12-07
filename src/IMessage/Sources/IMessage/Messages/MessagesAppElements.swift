@@ -669,7 +669,7 @@ final class MessagesAppElements {
 
     func defaultSkinToneButton(for emoji: Character) async throws -> Accessibility.Element {
         try await find("defaultSkinToneButton") {
-            for window in try app.appWindows() {
+            for window in allWindows {
                 let buttons: [(element: Accessibility.Element, frame: CGRect)] = ((try? window.children()) ?? []).compactMap { button in
                     guard (try? button.localizedDescription()) == String(emoji), let frame = try? button.frame() else { return nil }
                     return (button, frame)
