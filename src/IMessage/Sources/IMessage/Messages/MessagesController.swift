@@ -947,8 +947,14 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                         try await Task.sleep(forTimeInterval: 0.1) // wait for selection
                         try keyPresser.return() // select
                         if supportsSkinToneVariants {
-                            try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
-                            try keyPresser.return() // always select default skin tone
+                            let defaultSkinTone = try? await retry(withTimeout: 1.0, interval: 0.05) { () async throws in
+                                try await elements.defaultSkinToneButton(for: emoji)
+                            }
+                            if let defaultSkinTone {
+                                try defaultSkinTone.press()
+                            } else {
+                                try keyPresser.return() // always select default skin tone
+                            }
                         }
                         return
                     }
