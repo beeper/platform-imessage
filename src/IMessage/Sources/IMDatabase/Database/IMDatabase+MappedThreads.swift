@@ -115,7 +115,7 @@ public extension IMDatabase {
           m.is_read = 0
           AND \(unreadCandidatePredicateSQL)
           AND +cm.chat_id IN (\(placeholders))
-          AND (lr.chat_id IS NULL OR (cm.message_date, cm.message_id) > (lr.message_date, lr.message_id))
+          AND (lr.chat_id IS NULL OR (COALESCE(cm.message_date, 0), cm.message_id) > (COALESCE(lr.message_date, 0), lr.message_id))
         GROUP BY
           cm.chat_id
         """
