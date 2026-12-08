@@ -11,6 +11,8 @@ private let reactionSendTimeout: TimeInterval = 5
 private let loadAttachmentTimeout: TimeInterval = 60
 private let readReceiptLandTimeout: TimeInterval = 3
 private let messageDeleteLandTimeout: TimeInterval = 3
+private let createdThreadLookupTimeout: TimeInterval = 5
+private let createdThreadLookupInterval: TimeInterval = 0.25
 
 /// Process-wide PlatformAPI facade.
 ///
@@ -240,6 +242,7 @@ public final class PlatformAPI {
             }
         }
 
+        let lastRowID = userIDs.count == 1 ? try await lastMessageRowID() : nil
         try await withMessageSendLock {
             try await withMessagesController { controller in
                 try await controller.sendMessage(
@@ -251,7 +254,38 @@ public final class PlatformAPI {
                 )
             }
         }
+        if let lastRowID {
+            do {
+                if let createdThread = try await waitForCreatedSingleThread(since: lastRowID) {
+                    return .thread(createdThread)
+                }
+            } catch {
+                platformLog.warning("createThread: couldn't find the new chat after sending: \(error)")
+            }
+        }
         return .boolean(true)
+    }
+
+    /// Messages picks the new chat's guid itself (it normalizes the address), so
+    /// find the chat through the message we just sent rather than guessing the guid.
+    private func waitForCreatedSingleThread(since lastRowID: Int) async throws -> PlatformSDK.Thread? {
+        let deadline = Date().addingTimeInterval(createdThreadLookupTimeout)
+        while true {
+            let thread = try await runDBQuery { db, currentUser, accountID -> PlatformSDK.Thread? in
+                let sentThreadIDs = try db.sentMessageIDs(since: lastRowID).compactMap(\.threadID)
+                guard let threadID = sentThreadIDs.last(where: { $0.contains(";-;") }) else {
+                    return nil
+                }
+                return try Self.getThread(db: db, threadID: threadID, currentUser: currentUser, accountID: accountID)
+            }
+            if let thread {
+                return thread
+            }
+            guard Date() < deadline else {
+                return nil
+            }
+            try await Task.sleep(forTimeInterval: createdThreadLookupInterval)
+        }
     }
 
     public func updateThread(threadID publicThreadID: String, muted: Bool) async throws {
