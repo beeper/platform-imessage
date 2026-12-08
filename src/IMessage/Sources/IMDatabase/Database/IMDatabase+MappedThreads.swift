@@ -87,20 +87,40 @@ public extension IMDatabase {
         // stops SQLite probing the join's primary key once per requested chat,
         // which cost 0.5-1.4 s a page with 100k+ unread messages.
         let sql = """
+        WITH latest_read AS (
+          SELECT
+            lcm.chat_id, lcm.message_date, lcm.message_id
+          FROM
+            chat c
+            CROSS JOIN chat_message_join lcm ON lcm.chat_id = c.ROWID AND lcm.message_id = (
+              SELECT cm.message_id
+              FROM chat_message_join cm
+              INNER JOIN message m ON m.ROWID = cm.message_id
+              WHERE cm.chat_id = c.ROWID
+                AND m.is_read = 1
+                AND \(unreadCandidatePredicateSQL)
+              ORDER BY cm.message_date DESC, cm.message_id DESC
+              LIMIT 1
+            )
+          WHERE
+            c.ROWID IN (\(placeholders))
+        )
         SELECT
           cm.chat_id AS chat_id, COUNT(cm.chat_id) AS unread_count
         FROM
           message m
           CROSS JOIN chat_message_join cm ON cm.message_id = m.ROWID
+          LEFT JOIN latest_read lr ON lr.chat_id = cm.chat_id
         WHERE
           m.is_read = 0
           AND \(unreadCandidatePredicateSQL)
           AND +cm.chat_id IN (\(placeholders))
+          AND (lr.chat_id IS NULL OR (cm.message_date, cm.message_id) > (lr.message_date, lr.message_id))
         GROUP BY
           cm.chat_id
         """
         let statement = try Statement.prepare(escapedSQL: sql, for: database)
-        try statement.bind(chatRowIDs.map { $0 as any SQLiteBindable })
+        try statement.bind((chatRowIDs + chatRowIDs).map { $0 as any SQLiteBindable })
         return try statement.mapRowsUntilDone { row in
             (try row[0].expectConverting(Int.self), try row[1].expectConverting(Int.self))
         }.reduce(into: [:]) { result, pair in
