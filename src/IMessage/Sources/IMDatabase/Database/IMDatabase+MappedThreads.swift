@@ -95,7 +95,7 @@ public extension IMDatabase {
             CROSS JOIN chat_message_join lcm ON lcm.chat_id = c.ROWID AND lcm.message_id = (
               SELECT cm.message_id
               FROM chat_message_join cm
-              INNER JOIN message m ON m.ROWID = cm.message_id
+              CROSS JOIN message m ON m.ROWID = cm.message_id
               WHERE cm.chat_id = c.ROWID
                 AND m.is_read = 1
                 AND \(unreadCandidatePredicateSQL)
