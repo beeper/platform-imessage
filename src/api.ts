@@ -20,15 +20,9 @@ const SENT_ROW_COMMIT_GRACE_MS = 50
 
 const FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS = 120
 
-const ensureFullDiskAccess = async (caller: 'getCurrentUser' | 'login', waitSeconds = 0, isDisposed = () => false) => {
+const ensureFullDiskAccess = (caller: 'getCurrentUser' | 'login', waitedSeconds = 0) => {
   if (!REQUIRES_FULL_DISK_ACCESS) return
-  let status = imessage.MacPermissions.getAuthStatus('full-disk-access')
-  let waitedSeconds = 0
-  while (status !== 'authorized' && waitedSeconds < waitSeconds && !isDisposed()) {
-    await sleep(1_000)
-    waitedSeconds++
-    status = imessage.MacPermissions.getAuthStatus('full-disk-access')
-  }
+  const status = imessage.MacPermissions.getAuthStatus('full-disk-access')
   if (status !== 'authorized') {
     texts.log(`imsg: Full Disk Access is ${status} in ${caller} after waiting ${waitedSeconds}s, asking to reconnect (system uptime ${Math.round(os.uptime())}s)`)
     throw new ReAuthError('Full Disk Access is required for iMessage. Reconnect and enable Beeper in System Settings > Privacy & Security > Full Disk Access.')
@@ -61,7 +55,7 @@ export default class AppleiMessage implements PlatformAPI {
 
   private eventWatchingStartInFlight?: Promise<void>
 
-  private disposed = false
+  private readonly disposeController = new AbortController()
 
   private applyPersistedThreadState(thread: Thread): Thread {
     const archive = this.persistence?.getThreadProp(thread.id, 'archive')
@@ -120,16 +114,26 @@ export default class AppleiMessage implements PlatformAPI {
     texts.log('imsg: validated Messages database access')
   }
 
+  private async waitForFullDiskAccess() {
+    let waitedSeconds = 0
+    while (REQUIRES_FULL_DISK_ACCESS && waitedSeconds < FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS && imessage.MacPermissions.getAuthStatus('full-disk-access') !== 'authorized') {
+      await sleep(1_000, undefined, { signal: this.disposeController.signal })
+      waitedSeconds++
+    }
+    this.disposeController.signal.throwIfAborted()
+    return waitedSeconds
+  }
+
   getCurrentUser = async (): Promise<CurrentUser> => {
     // Desktop calls this while restoring saved accounts, before loading threads.
-    await ensureFullDiskAccess('getCurrentUser', FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS, () => this.disposed)
+    ensureFullDiskAccess('getCurrentUser', await this.waitForFullDiskAccess())
     const swiftAPI = this.swiftPlatformAPI!
     return parseSwiftMessageAPIJSON<CurrentUser>(await swiftAPI.getCurrentUser())
   }
 
   login = async (): Promise<LoginResult> => {
     try {
-      await ensureFullDiskAccess('login')
+      ensureFullDiskAccess('login')
       await this.ensureDB()
       return { type: 'success' }
     } catch (error) {
@@ -153,7 +157,6 @@ export default class AppleiMessage implements PlatformAPI {
   init = async (session: SerializedSession, { dataDirPath }: ClientContext) => {
     // Initialization must work without FDA so onboarding and reauthorization can request it.
     if (session && !IS_BIG_SUR_OR_UP) throw new Error(MIN_MACOS_VERSION_ERROR)
-    this.disposed = false
     const userDataDirPath = path.dirname(dataDirPath)
     this.experiments = await fs.readFile(path.join(userDataDirPath, 'imessage-enabled-experiments'), 'utf-8').catch(() => '')
     imessage.enabledExperiments = this.experiments
@@ -168,7 +171,7 @@ export default class AppleiMessage implements PlatformAPI {
   serializeSession = () => ({})
 
   dispose = async () => {
-    this.disposed = true
+    this.disposeController.abort()
     await this.swiftPlatformAPI?.dispose()
   }
 
