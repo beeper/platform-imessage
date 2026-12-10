@@ -26,6 +26,7 @@ struct MessageDraft {
     var parseTemplate: Bool?
     var linkedMessageID: String?
     var action: PlatformSDK.MessageAction?
+    var buttons: [PlatformSDK.MessageButton]?
     var behavior: PlatformSDK.MessageBehavior?
     var threadID: String?
     var sortKey: Any?
@@ -59,6 +60,7 @@ struct MessageDraft {
             parseTemplate: parseTemplate,
             linkedMessageID: linkedMessageID,
             action: action,
+            buttons: buttons,
             behavior: behavior,
             threadID: threadID,
             sortKey: sortKey,

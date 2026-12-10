@@ -85,6 +85,13 @@ struct Mapper {
             editInfo: editInfo
         ).filter(shouldKeepMessage)
 
+        if !messageParts.contains(where: \.isUnsent),
+           var richCardMessage = richCardMessage(partialMessage: partialMessage, attachments: attachments) {
+            partialHeader.apply(to: &richCardMessage)
+            partialFooter.apply(to: &richCardMessage)
+            messages = [richCardMessage]
+        }
+
         if messages.isEmpty,
            let placeholder = unsupportedBalloonPlaceholder(
             partialMessage: partialMessage,
@@ -348,6 +355,7 @@ struct Mapper {
             message.attachments = []
             message.tweets = []
             message.links = []
+            message.buttons = []
             message.reactions = []
             message.editHistory = []
             message.textHeading = ""

@@ -671,6 +671,21 @@ final class MessagesAppElements {
         characterPickerPopoverLocator.describeForFailure()
     }
 
+    func twoPersonSkinToneResult(for emoji: Character) -> Accessibility.Element? {
+        for window in allWindows {
+            let buttons = ((try? window.children()) ?? []).filter { (try? $0.role()) == Accessibility.Role.button }
+            guard buttons.count == 12, buttons.allSatisfy({ (try? $0.localizedDescription()) == String(emoji) }) else { continue }
+            let framed: [(element: Accessibility.Element, frame: CGRect)] = buttons.compactMap { button in
+                (try? button.frame()).map { (button, $0) }
+            }
+            guard framed.count == buttons.count else { continue }
+            return framed.max { lhs, rhs in
+                lhs.frame.minY != rhs.frame.minY ? lhs.frame.minY < rhs.frame.minY : lhs.frame.minX > rhs.frame.minX
+            }?.element
+        }
+        return nil
+    }
+
     var splitter: Accessibility.Element {
         get async throws {
             try await find("splitter", logTime: true) {

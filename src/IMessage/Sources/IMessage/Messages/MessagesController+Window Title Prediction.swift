@@ -236,12 +236,10 @@ private extension String {
 }
 
 private func shortFormattedList(_ items: [String]) -> String {
-    if #available(*, macOS 12) {
-        // e.g. "John & Jane" or "John, Jeff, & Jane"
-        return items.formatted(.list(type: .and, width: .short))
-    } else {
-        log.error("not on macOS 12 or later, window title predictions are almost certainly wrong")
-        // FIXME: this won't work because it doesn't use the short style
-        return ListFormatter.localizedString(byJoining: items)
-    }
+    items.enumerated().map { index, item in
+        let format = index == 0 ? LocalizedStrings.participantListFirstItem
+            : index == items.count - 1 ? LocalizedStrings.participantListFinalItem
+            : LocalizedStrings.participantListNonFinalItem
+        return String(format: format, item)
+    }.joined()
 }

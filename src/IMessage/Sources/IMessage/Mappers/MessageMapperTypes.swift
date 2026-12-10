@@ -3,6 +3,7 @@ import PlatformSDK
 
 let objectReplacementCharacter = "\u{fffc}"
 let imessageExtensionCharacter = "\u{fffd}"
+let richCardPlaceholderCharacter = "\u{fffe}"
 let associatedMessageGUIDPrefixRegex = try! NSRegularExpression(pattern: #"^(?:p:([-\d]+)/|bp:)"#)
 let uuidStart = 11
 let uuidLength = 36
