@@ -20,7 +20,7 @@ const SENT_ROW_COMMIT_GRACE_MS = 50
 
 type SentMessageFields = { id: MessageID, sortKey?: unknown, isErrored?: boolean, sendStatus?: { status?: string } | null }
 
-const UNSENT_MESSAGE_TRACKING_MS = 60 * 60 * 1_000
+const UNSENT_MESSAGE_TRACKING_MS = 24 * 60 * 60 * 1_000
 
 const isSendPending = (message: SentMessageFields) => message.sendStatus?.status === 'PENDING'
 
@@ -354,17 +354,17 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   private keepArchivedOverSentMessages(event: ServerEvent): ServerEvent[] {
-    if (this.unsentMessagesUnderArchive.size === 0) return []
+    if (this.unsentMessageThreads.size === 0) return []
     if (event.type !== ServerEventType.STATE_SYNC || event.objectName !== 'message') return []
     if (event.mutationType !== 'upsert' && event.mutationType !== 'update') return []
     const threadEvents: ServerEvent[] = []
     for (const entry of event.entries as SentMessageFields[]) {
       const hashedThreadID = this.unsentMessageThreads.get(entry.id)?.threadID
       const underArchive = hashedThreadID ? this.unsentMessagesUnderArchive.get(hashedThreadID) : undefined
-      if (hashedThreadID && underArchive?.has(entry.id)) {
+      if (hashedThreadID) {
         if (isSendPending(entry) || (event.mutationType === 'update' && !('sendStatus' in entry))) continue
         this.unsentMessageThreads.delete(entry.id)
-        underArchive.delete(entry.id)
+        if (!underArchive?.delete(entry.id)) continue
         if (underArchive.size === 0) this.unsentMessagesUnderArchive.delete(hashedThreadID)
         const threadEvent = entry.isErrored ? undefined : this.raiseArchiveAbove(hashedThreadID, entry)
         if (threadEvent) threadEvents.push(threadEvent)
