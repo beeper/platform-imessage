@@ -18,6 +18,14 @@ imessage.isLoggingEnabled = texts.isLoggingEnabled
 
 const SENT_ROW_COMMIT_GRACE_MS = 50
 
+const SEND_FINISH_TIMEOUT_MS = 15_000
+
+type SendStatusFields = { sendStatus?: { status?: string } | null, isErrored?: boolean }
+
+type SendFinishWaiter = () => void
+
+const isSendPending = (message: SendStatusFields) => message.sendStatus?.status === 'PENDING'
+
 const ensureFullDiskAccess = (caller: 'getCurrentUser' | 'login') => {
   if (!REQUIRES_FULL_DISK_ACCESS) return
   const status = imessage.MacPermissions.getAuthStatus('full-disk-access')
@@ -47,6 +55,10 @@ export default class AppleiMessage implements PlatformAPI {
   private onEvent: OnServerEventCallback | undefined
 
   private pendingThreadWrites = new Map<ThreadID, Set<Promise<unknown>>>()
+
+  private sendFinishWaiters = new Map<MessageID, SendFinishWaiter>()
+
+  private archiveRequestCounts = new Map<ThreadID, number>()
 
   private eventWatchingStarted = false
 
@@ -169,7 +181,9 @@ export default class AppleiMessage implements PlatformAPI {
           if (event.type === ServerEventType.STATE_SYNC && event.objectName === 'thread' && event.mutationType === 'delete') {
             event.entries.forEach(threadID => this.persistence?.deleteThread(threadID))
           }
-          evs.push(this.applyPersistedTranscriptionsToEvent(reviveSwiftMessageAPIValue(event)))
+          const revived = this.applyPersistedTranscriptionsToEvent(reviveSwiftMessageAPIValue(event))
+          this.resolveFinishedSends(revived)
+          evs.push(revived)
         }
       })
       onEvent(evs)
@@ -324,8 +338,47 @@ export default class AppleiMessage implements PlatformAPI {
     return write
   }
 
-  sendMessage = (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> =>
-    this.trackPendingWrite(hashedThreadID, this.sendMessageNow(hashedThreadID, content, options))
+  sendMessage = (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> => {
+    const send = this.sendMessageNow(hashedThreadID, content, options)
+    this.trackPendingWrite(hashedThreadID, send.then(result => this.waitForSendsToFinish(hashedThreadID, result)))
+    return send
+  }
+
+  private resolveFinishedSends(event: ServerEvent) {
+    if (this.sendFinishWaiters.size === 0) return
+    if (event.type !== ServerEventType.STATE_SYNC || event.objectName !== 'message') return
+    if (event.mutationType !== 'upsert' && event.mutationType !== 'update') return
+    for (const entry of event.entries as (SendStatusFields & { id: MessageID })[]) {
+      const finished = event.mutationType === 'upsert'
+        ? !isSendPending(entry)
+        : ('sendStatus' in entry && !isSendPending(entry)) || entry.isErrored === true
+      if (finished) this.sendFinishWaiters.get(entry.id)?.()
+    }
+  }
+
+  private async waitForSendsToFinish(hashedThreadID: ThreadID, result: boolean | Message[]) {
+    if (!Array.isArray(result)) return
+    const pendingIDs = result.filter(message => isSendPending(message as SendStatusFields)).map(message => message.id)
+    if (pendingIDs.length === 0) return
+    const finished = pendingIDs.map(id => new Promise<void>(resolve => {
+      this.sendFinishWaiters.set(id, resolve)
+    }))
+    const timeout = new AbortController()
+    try {
+      await Promise.all(pendingIDs.map(async id => {
+        const message = await this.getMessage(hashedThreadID, id).catch(() => undefined)
+        if (message && !isSendPending(message as SendStatusFields)) this.sendFinishWaiters.get(id)?.()
+      }))
+      const outcome = await Promise.race([
+        Promise.all(finished).then(() => 'finished' as const),
+        sleep(SEND_FINISH_TIMEOUT_MS, 'timed out' as const, { signal: timeout.signal }),
+      ])
+      if (outcome === 'timed out') texts.log(`imsg/send/${hashedThreadID}: Messages hasn't finished sending ${pendingIDs.length} message(s) after ${SEND_FINISH_TIMEOUT_MS} ms`)
+    } finally {
+      timeout.abort()
+      pendingIDs.forEach(id => this.sendFinishWaiters.delete(id))
+    }
+  }
 
   private sendMessageNow = async (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> => {
     // if (IS_TAHOE_OR_UP && options.quotedMessageID) throw Error('replies are not supported on macOS Tahoe')
@@ -498,12 +551,19 @@ export default class AppleiMessage implements PlatformAPI {
       }])
     }
 
+    const archiveRequest = (this.archiveRequestCounts.get(hashedThreadID) ?? 0) + 1
+    this.archiveRequestCounts.set(hashedThreadID, archiveRequest)
+
     if (archived) {
       const pendingWrites = this.pendingThreadWrites.get(hashedThreadID)
       if (pendingWrites?.size) {
         texts.log(`imsg/archive/${hashedThreadID}: waiting for ${pendingWrites.size} pending send(s) or reaction(s)`)
         await Promise.allSettled([...pendingWrites])
         await sleep(SENT_ROW_COMMIT_GRACE_MS)
+        if (this.archiveRequestCounts.get(hashedThreadID) !== archiveRequest) {
+          texts.log(`imsg/archive/${hashedThreadID}: superseded by a newer archive or unarchive while waiting`)
+          return
+        }
       }
 
       const chat = await this.getThread(hashedThreadID)
