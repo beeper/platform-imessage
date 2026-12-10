@@ -18,6 +18,7 @@ jest.mock('./IMessage/lib', () => ({
     },
   },
 }))
+jest.mock('timers/promises', () => ({ setTimeout: async () => {} }))
 jest.mock('./csr', () => ({ csrStatus: async () => 'enabled.' }))
 jest.mock('./persistence', () => ({ makeJSONPersistence: async () => ({}) }))
 jest.mock('./common-constants', () => ({
