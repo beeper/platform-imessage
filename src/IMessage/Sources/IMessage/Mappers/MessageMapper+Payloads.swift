@@ -195,6 +195,19 @@ extension Mapper {
         return normalizeFoundationObject(plist) as? JSONObject ?? [:]
     }
 
+    func richLinkAwaitsPayloadAttachments() -> Bool {
+        guard let payload = payloadData() as? JSONObject,
+              let richLinkMetadata = payload.dictionary("richLinkMetadata") else {
+            return false
+        }
+        let payloadAttachments = pluginPayloadAttachments(from: attachmentRows.compactMap { attachment(from: $0) })
+        let images = [richLinkMetadata.dictionary("image"), richLinkMetadata.dictionary("icon")]
+            + (richLinkMetadata.dictionary("alternateImages")?.array("NS.objects") ?? []).map { $0 as? JSONObject }
+        return images
+            .compactMap { $0?.int("richLinkImageAttachmentSubstituteIndex") }
+            .contains { availablePayloadAttachment(payloadAttachments, at: $0) == nil }
+    }
+
     private func availablePayloadAttachment(_ payloadAttachments: [PlatformSDK.Attachment], at index: Int?) -> PlatformSDK.Attachment? {
         guard let index,
               let attachment = payloadAttachments[safe: index],

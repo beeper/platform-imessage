@@ -1,4 +1,5 @@
 import Collections
+import CryptoKit
 import Foundation
 import IMDatabase
 import Logging
@@ -23,8 +24,7 @@ struct PendingMessageHydrationCandidate {
     let firstSeen: Date
     let chatGUID: String
     let kind: PendingMessageHydrationKind
-    var mappedPayload: Data?
-    var mappedTransferStates: [Attachment.IMFileTransferState]?
+    var mappedFingerprint: SHA256.Digest?
 }
 
 struct PendingSendStatusCandidate {
@@ -58,7 +58,7 @@ final class EventWatcher {
     /// recovery path. Repopulated from scratch on every tick.
     var newMessageRowIDsAwaitingSendCommit: [Int] = []
     var messageHydrationRowIDsAwaitingSendCommit: [Int] = []
-    var attachmentLoadRowIDsAwaitingSendCommit: [Int] = []
+    var linkPreviewFingerprintsAwaitingSendCommit: [Int: SHA256.Digest] = [:]
     var sendStatusRowStatesAwaitingSendCommit: [Int: PendingSendStatusRowState] = [:]
     /// One-shot timer that re-triggers a tick while pending resolution work
     /// remains, so it isn't stranded when the database otherwise goes quiet.
