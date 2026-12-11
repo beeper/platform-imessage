@@ -18,6 +18,7 @@ jest.mock('./IMessage/lib', () => ({
     },
   },
 }))
+jest.mock('timers/promises', () => ({ setTimeout: async () => {} }))
 jest.mock('./csr', () => ({ csrStatus: async () => 'enabled.' }))
 jest.mock('./persistence', () => ({ makeJSONPersistence: async () => ({}) }))
 jest.mock('./common-constants', () => ({
@@ -62,7 +63,8 @@ test.each(['denied', 'restricted', 'not determined'] as const)('restoring an acc
   const api = new AppleiMessage(context.accountID)
   await api.init({}, context)
 
-  await expect(api.getCurrentUser()).rejects.toBeInstanceOf(ReAuthError)
+  await expect(api.getCurrentUser()).resolves.toBeUndefined()
+  await expect(api.getThreads('normal')).rejects.toBeInstanceOf(ReAuthError)
 
   expect(permissions.getAuthStatus).toHaveBeenCalledWith('full-disk-access')
   expect(nativeAPI.getCurrentUser).not.toHaveBeenCalled()
@@ -82,7 +84,8 @@ test('login requires FDA even if Messages database access would succeed', async 
 test('an account recovers after FDA is granted and requires reauthorization if it is revoked', async () => {
   const api = new AppleiMessage(context.accountID)
   await api.init({}, context)
-  await expect(api.getCurrentUser()).rejects.toBeInstanceOf(ReAuthError)
+  await expect(api.getCurrentUser()).resolves.toBeUndefined()
+  await expect(api.getThreads('normal')).rejects.toBeInstanceOf(ReAuthError)
 
   permissions.getAuthStatus.mockReturnValue('authorized')
   await expect(api.login()).resolves.toEqual({ type: 'success' })
@@ -90,7 +93,8 @@ test('an account recovers after FDA is granted and requires reauthorization if i
   await expect(api.getCurrentUser()).resolves.toEqual(currentUser)
 
   permissions.getAuthStatus.mockReturnValue('denied')
-  await expect(api.getCurrentUser()).rejects.toBeInstanceOf(ReAuthError)
+  await expect(api.getCurrentUser()).resolves.toEqual(currentUser)
+  await expect(api.getThreads('normal')).rejects.toBeInstanceOf(ReAuthError)
   expect(nativeAPI.getCurrentUser).toHaveBeenCalledTimes(1)
 })
 
