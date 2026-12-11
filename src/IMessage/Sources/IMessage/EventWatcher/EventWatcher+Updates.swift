@@ -189,6 +189,7 @@ extension EventWatcher {
 
         newMessageRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
         messageHydrationRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
+        attachmentLoadRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
         sendStatusRowStatesAwaitingSendCommit.removeAll(keepingCapacity: true)
 
         let queryResult = try db.messages(since: updatesCursor)
@@ -222,6 +223,14 @@ extension EventWatcher {
         for rowID in messageHydrationRowIDsAwaitingSendCommit {
             pendingMessageHydrationCandidates.removeValue(forKey: rowID)
         }
+        for rowID in attachmentLoadRowIDsAwaitingSendCommit {
+            guard let candidate = pendingMessageHydrationCandidates[rowID] else { continue }
+            pendingMessageHydrationCandidates[rowID] = PendingMessageHydrationCandidate(
+                firstSeen: candidate.firstSeen,
+                chatGUID: candidate.chatGUID,
+                kind: .attachmentLoad
+            )
+        }
         for (rowID, state) in sendStatusRowStatesAwaitingSendCommit {
             if state.isFinished {
                 pendingSendStatusCandidates.removeValue(forKey: rowID)
@@ -232,6 +241,7 @@ extension EventWatcher {
         }
         newMessageRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
         messageHydrationRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
+        attachmentLoadRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
         sendStatusRowStatesAwaitingSendCommit.removeAll(keepingCapacity: true)
         schedulePendingWakeIfNeeded()
     }
@@ -463,9 +473,13 @@ extension EventWatcher {
 
         var hydratableRows: [MappedMessageRow] = []
         for row in messageRows {
-            switch pendingMessageHydrationCandidates[row.rowID]?.kind {
+            let candidate = pendingMessageHydrationCandidates[row.rowID]
+            switch candidate?.kind {
             case .linkPreview:
-                if row.payloadData?.isEmpty == false {
+                if row.payloadData?.isEmpty == false,
+                   row.isFromMe == 1
+                    || candidate?.mappedPayload != row.payloadData
+                    || candidate?.mappedTransferStates != (transferStates[row.rowID] ?? []) {
                     hydratableRows.append(row)
                 }
             case .attachmentLoad:
@@ -505,6 +519,8 @@ extension EventWatcher {
             // `payload_data` doesn't guarantee a preview actually surfaced.
             if candidate.kind == .linkPreview,
                !Self.mappedMessagesContainPreview(mappedMessagesByRowID[row.rowID] ?? []) {
+                pendingMessageHydrationCandidates[row.rowID]?.mappedPayload = row.payloadData
+                pendingMessageHydrationCandidates[row.rowID]?.mappedTransferStates = transferStates[row.rowID] ?? []
                 continue
             }
 
@@ -518,11 +534,7 @@ extension EventWatcher {
             ))
             if candidate.kind == .linkPreview,
                transferStates[row.rowID]?.contains(where: \.isTransferring) == true {
-                pendingMessageHydrationCandidates[row.rowID] = PendingMessageHydrationCandidate(
-                    firstSeen: candidate.firstSeen,
-                    chatGUID: candidate.chatGUID,
-                    kind: .attachmentLoad
-                )
+                attachmentLoadRowIDsAwaitingSendCommit.append(row.rowID)
                 continue
             }
             // Keep the candidate pending until its hydration event is sent
