@@ -441,7 +441,7 @@ final class MessagesController {
 
     init(windowCoordinator suppliedCoordinator: WindowCoordinator? = nil, reportErrorMessage: @escaping (_ txt: String) -> Void) async throws {
         self.reportErrorMessage = reportErrorMessage
-        guard Accessibility.isTrusted() else {
+        guard MacPermissions.isAccessibilityTrustedPromptingOncePerLoss() else {
             throw ErrorMessage("Beeper does not have \(LocalizedStrings.accessibilityPermissionLabel) permission")
         }
 
@@ -936,7 +936,15 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             throw error
                         }
                         try searchField.value(assign: search.query)
-                        try await Task.sleep(forTimeInterval: 0.75) // wait for search
+                        do {
+                            _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
+                                try await elements.characterPickerSearchResult(search)
+                            }
+                        } catch {
+                            try? searchField.value(assign: "")
+                            try? keyPresser.escape()
+                            throw ReactionSearchError(emoji: emoji, underlying: error)
+                        }
                         // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
                         try keyPresser.downArrow()
                         // 6 columns in the character picker matrix
@@ -948,7 +956,11 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                         try keyPresser.return() // select
                         if supportsSkinToneVariants {
                             try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
-                            try keyPresser.return() // always select default skin tone
+                            if let twoPersonResult = elements.twoPersonSkinToneResult(for: emoji) {
+                                try twoPersonResult.press()
+                            } else {
+                                try keyPresser.return() // always select default skin tone
+                            }
                         }
                         return
                     }

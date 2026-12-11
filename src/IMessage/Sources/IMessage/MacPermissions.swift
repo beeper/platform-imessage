@@ -19,6 +19,7 @@ public enum MacPermissionAuthStatus: String, Sendable {
 public enum MacPermissions {
     private static let accessManager = MessagesAccessManager()
     private static let lastFullDiskAccessFailure = Protected<String?>()
+    private static let promptedForMissingAccessibility = Protected(false)
 
     public static var requiresFullDiskAccess: Bool {
         if #available(macOS 27, *) { return true }
@@ -43,6 +44,24 @@ public enum MacPermissions {
         case .automation:
             return automationAuthStatus()
         }
+    }
+
+    static func isAccessibilityTrustedPromptingOncePerLoss() -> Bool {
+        guard AXIsProcessTrusted() else {
+            let shouldPrompt = promptedForMissingAccessibility.withLock { prompted in
+                let shouldPrompt = !prompted
+                prompted = true
+                return shouldPrompt
+            }
+            if shouldPrompt {
+                log.warning("\(LocalizedStrings.accessibilityPermissionLabel) permission is missing, asking macOS to prompt")
+                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+            }
+            return false
+        }
+        promptedForMissingAccessibility.withLock { $0 = false }
+        return true
     }
 
     public static func askForAccessibilityAccess() {
