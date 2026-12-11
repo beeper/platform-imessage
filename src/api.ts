@@ -18,7 +18,7 @@ imessage.isLoggingEnabled = texts.isLoggingEnabled
 
 const SENT_ROW_COMMIT_GRACE_MS = 50
 
-const SEND_FINISH_TIMEOUT_MS = 10_000
+const SEND_FINISH_TIMEOUT_MS = 2 * 60 * 1_000
 
 const SEND_FINISH_POLL_MS = 100
 
@@ -56,6 +56,8 @@ export default class AppleiMessage implements PlatformAPI {
   private pendingThreadWrites = new Map<ThreadID, Set<Promise<unknown>>>()
 
   private archiveRequests = new Map<ThreadID, number>()
+
+  private disposed = false
 
   private eventWatchingStarted = false
 
@@ -165,6 +167,7 @@ export default class AppleiMessage implements PlatformAPI {
   serializeSession = () => ({})
 
   dispose = async () => {
+    this.disposed = true
     await this.swiftPlatformAPI?.dispose()
   }
 
@@ -495,42 +498,76 @@ export default class AppleiMessage implements PlatformAPI {
     })
   }
 
-  private async waitForSendsToFinish(hashedThreadID: ThreadID, unsentMessages: Message[]) {
-    if (!unsentMessages.length) return []
+  private syncArchive(hashedThreadID: ThreadID, archivedUpTo: Date | undefined) {
+    if (archivedUpTo) {
+      const newArchivalOrder = archivedUpTo.getTime()
+      const persistedArchivedAt = makeAppleDate(archivedUpTo)
+      texts.log(`imsg/archive/${hashedThreadID}: setting isArchivedUpToOrder=${newArchivalOrder} ("${persistedArchivedAt}")`)
+      this.persistence?.setThreadProp(hashedThreadID, 'archive', {
+        archivedAt: persistedArchivedAt,
+      })
+    } else {
+      texts.log(`imsg/archive/${hashedThreadID}: unarchiving`)
+      this.persistence?.deleteThreadProp(hashedThreadID, 'archive')
+    }
+    const patch: Partial<BeeperThread> = {
+      extra: {
+        isArchivedUpToOrder: archivedUpTo?.getTime() ?? null,
+        isArchivedUpto: null,
+      },
+    }
+    texts.log(`imsg/archive/${hashedThreadID}: syncing thread ${hashedThreadID} with patch: ${JSON.stringify(patch)}`)
+    this.onEvent?.([{
+      type: ServerEventType.STATE_SYNC,
+      objectName: 'thread',
+      mutationType: 'update',
+      entries: [{ id: hashedThreadID, ...patch }],
+      objectIDs: {},
+    }])
+  }
+
+  private async archiveAfterSends(hashedThreadID: ThreadID, unsentMessages: Message[], archivedAt: Date, isCurrent: () => boolean) {
     texts.log(`imsg/archive/${hashedThreadID}: waiting for ${unsentMessages.length} unsent message(s) to go out`)
     const deadline = Date.now() + SEND_FINISH_TIMEOUT_MS
-    for (;;) {
-      const messages = await Promise.all(unsentMessages.map(message => this.getMessage(hashedThreadID, message.id)))
-      if (!messages.some(message => message && isSendPending(message))) return messages
-      if (Date.now() >= deadline) {
-        texts.log(`imsg/archive/${hashedThreadID}: messages still unsent after ${SEND_FINISH_TIMEOUT_MS} ms, archiving anyway`)
-        return messages
-      }
+    let messages: (Message | undefined)[] = unsentMessages
+    while (isCurrent() && messages.some(message => message && isSendPending(message)) && Date.now() < deadline) {
       await sleep(SEND_FINISH_POLL_MS)
+      messages = await Promise.all(unsentMessages.map(message => this.getMessage(hashedThreadID, message.id)))
     }
+    if (!isCurrent()) return
+    if (messages.some(message => message?.isErrored)) {
+      texts.log(`imsg/archive/${hashedThreadID}: a message sent before archiving failed, keeping the chat in the inbox`)
+      this.syncArchive(hashedThreadID, undefined)
+      return
+    }
+    if (messages.some(message => message && isSendPending(message))) {
+      texts.log(`imsg/archive/${hashedThreadID}: messages still unsent after ${SEND_FINISH_TIMEOUT_MS} ms, archiving anyway`)
+      this.syncArchive(hashedThreadID, archivedAt)
+      return
+    }
+    const latestMessages = await this.getMessages(hashedThreadID)
+    if (!isCurrent()) return
+    const hasNewReply = latestMessages.items.some(message => !message.isSender && Number(message.sortKey) > archivedAt.getTime())
+    const sentUpTo = hasNewReply ? 0 : Math.max(...messages.map(message => Number(message?.sortKey) || 0))
+    this.syncArchive(hashedThreadID, new Date(Math.max(archivedAt.getTime(), sentUpTo)))
   }
 
   archiveThread = async (hashedThreadID: string, archived: boolean) => {
-    const stateSyncThread = (patch: Partial<BeeperThread>) => {
-      texts.log(`imsg/archive/${hashedThreadID}: syncing thread ${hashedThreadID} with patch: ${JSON.stringify(patch)}`)
-      this.onEvent?.([{
-        type: ServerEventType.STATE_SYNC,
-        objectName: 'thread',
-        mutationType: 'update',
-        entries: [{ id: hashedThreadID, ...patch }],
-        objectIDs: {},
-      }])
-    }
-
     const archiveRequest = (this.archiveRequests.get(hashedThreadID) ?? 0) + 1
     this.archiveRequests.set(hashedThreadID, archiveRequest)
+    const isCurrent = () => !this.disposed && this.archiveRequests.get(hashedThreadID) === archiveRequest
 
     if (archived) {
       const pendingWrites = this.pendingThreadWrites.get(hashedThreadID)
       if (pendingWrites?.size) {
         texts.log(`imsg/archive/${hashedThreadID}: waiting for ${pendingWrites.size} pending send(s) or reaction(s)`)
-        await Promise.allSettled([...pendingWrites])
+        const results = await Promise.allSettled([...pendingWrites])
         await sleep(SENT_ROW_COMMIT_GRACE_MS)
+        if (results.some(result => result.status === 'rejected')) {
+          texts.log(`imsg/archive/${hashedThreadID}: a send or reaction made before archiving failed, keeping the chat in the inbox`)
+          if (isCurrent()) this.syncArchive(hashedThreadID, undefined)
+          return
+        }
       }
 
       const chat = await this.getThread(hashedThreadID)
@@ -552,47 +589,25 @@ export default class AppleiMessage implements PlatformAPI {
       // was deleted for all devices (gone from `chat_message_join`) — we don't
       // observe those deletions, so `now` is the only value guaranteed to cover
       // anything still cached.
-      const archivedAt = Date.now()
-      const sentMessages = await this.waitForSendsToFinish(hashedThreadID, chat.messages?.items.filter(isSendPending) ?? [])
-      if (this.archiveRequests.get(hashedThreadID) !== archiveRequest) {
+      const now = new Date()
+      const unsentMessages = (await this.getMessages(hashedThreadID)).items.filter(isSendPending)
+      if (!isCurrent()) {
         texts.log(`imsg/archive/${hashedThreadID}: a newer archive or unarchive came in while this one waited, skipping`)
         return
       }
-      if (sentMessages.some(message => message?.isErrored)) {
-        texts.log(`imsg/archive/${hashedThreadID}: a message sent before archiving failed, keeping the chat in the inbox`)
-        this.persistence?.deleteThreadProp(hashedThreadID, 'archive')
-        stateSyncThread({
-          extra: {
-            isArchivedUpToOrder: null,
-            isArchivedUpto: null,
-          },
-        })
+      if (!unsentMessages.length) {
+        this.syncArchive(hashedThreadID, now)
         return
       }
-      const now = new Date(Math.max(archivedAt, ...sentMessages.map(message => Number(message?.sortKey) || 0)))
-      const newArchivalOrder = now.getTime()
-      const persistedArchivedAt = makeAppleDate(now)
-      texts.log(`imsg/archive/${hashedThreadID}: setting isArchivedUpToOrder=${newArchivalOrder} ("${persistedArchivedAt}")`)
-
       this.persistence?.setThreadProp(hashedThreadID, 'archive', {
-        archivedAt: persistedArchivedAt,
+        archivedAt: makeAppleDate(now),
       })
-      stateSyncThread({
-        extra: {
-          isArchivedUpToOrder: newArchivalOrder,
-          isArchivedUpto: null,
-        },
+      this.archiveAfterSends(hashedThreadID, unsentMessages, now, isCurrent).catch(error => {
+        texts.error(`imsg/archive/${hashedThreadID}: waiting for unsent messages failed:`, error)
+        if (isCurrent()) this.syncArchive(hashedThreadID, now)
       })
     } else {
-      texts.log(`imsg/archive/${hashedThreadID}: unarchiving`)
-
-      this.persistence?.deleteThreadProp(hashedThreadID, 'archive')
-      stateSyncThread({
-        extra: {
-          isArchivedUpToOrder: null,
-          isArchivedUpto: null,
-        },
-      })
+      this.syncArchive(hashedThreadID, undefined)
     }
   }
 }
