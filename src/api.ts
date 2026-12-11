@@ -18,12 +18,6 @@ imessage.isLoggingEnabled = texts.isLoggingEnabled
 
 const SENT_ROW_COMMIT_GRACE_MS = 50
 
-type SentMessageFields = { id: MessageID, sortKey?: unknown, isErrored?: boolean, sendStatus?: { status?: string } | null }
-
-const UNSENT_MESSAGE_TRACKING_MS = 24 * 60 * 60 * 1_000
-
-const isSendPending = (message: SentMessageFields) => message.sendStatus?.status === 'PENDING'
-
 const ensureFullDiskAccess = (caller: 'getCurrentUser' | 'login') => {
   if (!REQUIRES_FULL_DISK_ACCESS) return
   const status = imessage.MacPermissions.getAuthStatus('full-disk-access')
@@ -53,12 +47,6 @@ export default class AppleiMessage implements PlatformAPI {
   private onEvent: OnServerEventCallback | undefined
 
   private pendingThreadWrites = new Map<ThreadID, Set<Promise<unknown>>>()
-
-  private unsentMessageThreads = new Map<MessageID, { threadID: ThreadID, sentAt: number }>()
-
-  private unsentMessagesUnderArchive = new Map<ThreadID, Set<MessageID>>()
-
-  private archiveRequestCounts = new Map<ThreadID, number>()
 
   private eventWatchingStarted = false
 
@@ -181,8 +169,7 @@ export default class AppleiMessage implements PlatformAPI {
           if (event.type === ServerEventType.STATE_SYNC && event.objectName === 'thread' && event.mutationType === 'delete') {
             event.entries.forEach(threadID => this.persistence?.deleteThread(threadID))
           }
-          const revived = this.applyPersistedTranscriptionsToEvent(reviveSwiftMessageAPIValue(event))
-          evs.push(...this.keepArchivedOverSentMessages(revived), revived)
+          evs.push(this.applyPersistedTranscriptionsToEvent(reviveSwiftMessageAPIValue(event)))
         }
       })
       onEvent(evs)
@@ -338,69 +325,7 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   sendMessage = (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> =>
-    this.trackPendingWrite(hashedThreadID, this.sendMessageNow(hashedThreadID, content, options).then(result => {
-      if (Array.isArray(result)) this.rememberUnsentMessages(hashedThreadID, result)
-      return result
-    }))
-
-  private rememberUnsentMessages(hashedThreadID: ThreadID, messages: SentMessageFields[]) {
-    const now = Date.now()
-    for (const [messageID, { sentAt }] of this.unsentMessageThreads) {
-      if (now - sentAt > UNSENT_MESSAGE_TRACKING_MS) this.unsentMessageThreads.delete(messageID)
-    }
-    for (const message of messages) {
-      if (isSendPending(message)) this.unsentMessageThreads.set(message.id, { threadID: hashedThreadID, sentAt: now })
-    }
-  }
-
-  private keepArchivedOverSentMessages(event: ServerEvent): ServerEvent[] {
-    if (this.unsentMessageThreads.size === 0) return []
-    if (event.type !== ServerEventType.STATE_SYNC || event.objectName !== 'message') return []
-    if (event.mutationType !== 'upsert' && event.mutationType !== 'update') return []
-    const threadEvents: ServerEvent[] = []
-    for (const entry of event.entries as SentMessageFields[]) {
-      const hashedThreadID = this.unsentMessageThreads.get(entry.id)?.threadID
-      const underArchive = hashedThreadID ? this.unsentMessagesUnderArchive.get(hashedThreadID) : undefined
-      if (hashedThreadID) {
-        if (isSendPending(entry) || (event.mutationType === 'update' && !('sendStatus' in entry))) continue
-        this.unsentMessageThreads.delete(entry.id)
-        if (!underArchive?.delete(entry.id)) continue
-        if (underArchive.size === 0) this.unsentMessagesUnderArchive.delete(hashedThreadID)
-        const threadEvent = entry.isErrored ? undefined : this.raiseArchiveAbove(hashedThreadID, entry)
-        if (threadEvent) threadEvents.push(threadEvent)
-      } else if (event.mutationType === 'upsert') {
-        this.stopKeepingArchivedIfNewer(event.objectIDs.threadID, entry)
-      }
-    }
-    return threadEvents
-  }
-
-  private stopKeepingArchivedIfNewer(hashedThreadID: ThreadID | undefined, message: SentMessageFields) {
-    if (!hashedThreadID || !this.unsentMessagesUnderArchive.has(hashedThreadID)) return
-    if (!(Number(message.sortKey) > (this.archivedUpToOrder(hashedThreadID) ?? Infinity))) return
-    texts.log(`imsg/archive/${hashedThreadID}: ${message.id} arrived after archiving, letting it bring the chat back`)
-    this.unsentMessagesUnderArchive.delete(hashedThreadID)
-  }
-
-  private archivedUpToOrder(hashedThreadID: ThreadID) {
-    const archivedAt = this.persistence?.getThreadProp(hashedThreadID, 'archive')?.archivedAt
-    return archivedAt ? appleDateToMillisSinceEpoch(archivedAt) : undefined
-  }
-
-  private raiseArchiveAbove(hashedThreadID: ThreadID, message: SentMessageFields): ServerEvent | undefined {
-    const archivedUpToOrder = this.archivedUpToOrder(hashedThreadID)
-    const sortKey = Number(message.sortKey)
-    if (archivedUpToOrder === undefined || !(sortKey > archivedUpToOrder)) return
-    texts.log(`imsg/archive/${hashedThreadID}: ${message.id} went out after archiving, raising isArchivedUpToOrder to ${sortKey}`)
-    this.persistence?.setThreadProp(hashedThreadID, 'archive', { archivedAt: makeAppleDate(new Date(sortKey)) })
-    return {
-      type: ServerEventType.STATE_SYNC,
-      objectName: 'thread',
-      mutationType: 'update',
-      entries: [{ id: hashedThreadID, extra: { isArchivedUpToOrder: sortKey, isArchivedUpto: null } }],
-      objectIDs: {},
-    }
-  }
+    this.trackPendingWrite(hashedThreadID, this.sendMessageNow(hashedThreadID, content, options))
 
   private sendMessageNow = async (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> => {
     // if (IS_TAHOE_OR_UP && options.quotedMessageID) throw Error('replies are not supported on macOS Tahoe')
@@ -573,9 +498,6 @@ export default class AppleiMessage implements PlatformAPI {
       }])
     }
 
-    const archiveRequest = (this.archiveRequestCounts.get(hashedThreadID) ?? 0) + 1
-    this.archiveRequestCounts.set(hashedThreadID, archiveRequest)
-
     if (archived) {
       const pendingWrites = this.pendingThreadWrites.get(hashedThreadID)
       if (pendingWrites?.size) {
@@ -597,11 +519,6 @@ export default class AppleiMessage implements PlatformAPI {
         return
       }
 
-      if (this.archiveRequestCounts.get(hashedThreadID) !== archiveRequest) {
-        texts.log(`imsg/archive/${hashedThreadID}: a newer archive or unarchive came in while this one waited, skipping`)
-        return
-      }
-
       // Archive cutoff is `now`, not the DB's latest-message date: the renderer
       // un-archives when its cached latest-message sortKey exceeds
       // `isArchivedUpToOrder`, and its cache can outrun the DB when a message
@@ -616,9 +533,6 @@ export default class AppleiMessage implements PlatformAPI {
       this.persistence?.setThreadProp(hashedThreadID, 'archive', {
         archivedAt: persistedArchivedAt,
       })
-      const unsentMessageIDs = [...this.unsentMessageThreads].filter(([, { threadID }]) => threadID === hashedThreadID).map(([messageID]) => messageID)
-      if (unsentMessageIDs.length) this.unsentMessagesUnderArchive.set(hashedThreadID, new Set(unsentMessageIDs))
-      else this.unsentMessagesUnderArchive.delete(hashedThreadID)
       stateSyncThread({
         extra: {
           isArchivedUpToOrder: newArchivalOrder,
@@ -627,7 +541,6 @@ export default class AppleiMessage implements PlatformAPI {
       })
     } else {
       texts.log(`imsg/archive/${hashedThreadID}: unarchiving`)
-      this.unsentMessagesUnderArchive.delete(hashedThreadID)
 
       this.persistence?.deleteThreadProp(hashedThreadID, 'archive')
       stateSyncThread({
