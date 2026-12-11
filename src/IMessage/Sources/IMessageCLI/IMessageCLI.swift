@@ -95,10 +95,10 @@ private enum AuthorizationRequirement: String {
 
     var title: String {
         switch self {
-        case .accessibility: return LocalizedStrings.accessibilityPermissionLabel
-        case .contacts: return "Contacts"
+        case .accessibility: return MacPermissions.AuthType.accessibility.label
+        case .contacts: return MacPermissions.AuthType.contacts.label
         case .messagesData: return "Messages Data"
-        case .fullDiskAccess: return "Full Disk Access"
+        case .fullDiskAccess: return MacPermissions.AuthType.fullDiskAccess.label
         }
     }
 
@@ -115,7 +115,7 @@ private enum AuthorizationRequirement: String {
             return (ok, ok ? "The CLI can read your local Messages data." : "The CLI cannot read ~/Library/Messages yet.")
         case .fullDiskAccess:
             let ok = MacPermissions.getAuthStatus(.fullDiskAccess) == .authorized
-            return (ok, ok ? "The CLI can read protected Messages settings." : "Enable your current Terminal app in System Settings > Privacy & Security > Full Disk Access.")
+            return (ok, ok ? "The CLI can read protected Messages settings." : "Enable your current Terminal app in System Settings > Privacy & Security > \(title).")
         }
     }
 

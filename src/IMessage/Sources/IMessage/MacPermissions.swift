@@ -31,6 +31,16 @@ public enum MacPermissions {
         case contacts
         case fullDiskAccess = "full-disk-access"
         case automation
+
+        /// The service's title in System Settings > Privacy & Security, in System Settings' language.
+        public var label: String {
+            switch self {
+            case .accessibility: LocalizedStrings.accessibilityPermissionLabel
+            case .contacts: LocalizedStrings.contactsPermissionLabel
+            case .fullDiskAccess: LocalizedStrings.fullDiskAccessPermissionLabel
+            case .automation: LocalizedStrings.automationPermissionLabel
+            }
+        }
     }
 
     public static func getAuthStatus(_ type: AuthType) -> MacPermissionAuthStatus {

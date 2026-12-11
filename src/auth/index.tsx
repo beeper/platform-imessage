@@ -39,6 +39,23 @@ const proxiedAuthStatusFns = {
   automation: 'getAutomationAuthStatus',
 } satisfies Record<NativeMacPermissionAuthType, keyof PAPI['proxiedAuthFns']>
 
+const proxiedPermissionLabelFns = {
+  accessibility: 'getAccessibilityPermissionLabel',
+  contacts: 'getContactsPermissionLabel',
+  'full-disk-access': 'getFullDiskAccessPermissionLabel',
+  automation: 'getAutomationPermissionLabel',
+} satisfies Record<NativeMacPermissionAuthType, keyof PAPI['proxiedAuthFns']>
+
+/** Titles as System Settings > Privacy & Security shows them, in its language. */
+const usePermissionLabels = (callProxiedFn: CallProxiedFn) => {
+  const getLabels = useCallback(async () => {
+    const entries = await Promise.all(Object.entries(proxiedPermissionLabelFns).map(async ([type, fn]) =>
+      [type, await callProxiedFn<string>(fn)] as const))
+    return Object.fromEntries(entries) as Partial<Record<NativeMacPermissionAuthType, string>>
+  }, [callProxiedFn])
+  return useAsync(getLabels).value
+}
+
 const useMacPermission = (callProxiedFn: CallProxiedFn, authType: NativeMacPermissionAuthType | 'messages-data') => {
   const isAuthorized = useCallback(
     () => (authType === 'messages-data'
@@ -171,9 +188,7 @@ const ChecklistPage: React.FC<Props> = props => {
   // NOTE(skip): this prop is defined as optional in platform-sdk
   const [loggingIn, setLoggingIn] = useState(false)
   const askedContacts = useRef(false)
-  const { value: accessibilityPermissionLabel } = useAsync(useCallback(
-    () => callProxiedFn<string>('getAccessibilityPermissionLabel'), [callProxiedFn],
-  ))
+  const permissionLabels = usePermissionLabels(callProxiedFn)
   const { authorized: contactsAuthorized } = useMacPermission(callProxiedFn, 'contacts')
   const { authorized: axAuthorized } = useMacPermission(callProxiedFn, 'accessibility')
   const { authorized: dataAuthorized, refreshAuthorization: refreshDataAuthorization } = useMacPermission(callProxiedFn, REQUIRES_FULL_DISK_ACCESS ? 'full-disk-access' : 'messages-data')
@@ -235,7 +250,7 @@ const ChecklistPage: React.FC<Props> = props => {
   const checklistItems: ChecklistItemProps[] = [
     {
       icon: <svg className="icon" style={{ translate: '0 1px' /* optical alignment */ }} viewBox="0 0 16 16" height="1em" width="1em"><path d="M8 4.143A1.071 1.071 0 1 0 8 2a1.071 1.071 0 0 0 0 2.143Zm-4.668 1.47 3.24.316v2.5l-.323 4.585A.383.383 0 0 0 7 13.14l.826-4.017c.045-.18.301-.18.346 0L9 13.139a.383.383 0 0 0 .752-.125L9.43 8.43v-2.5l3.239-.316a.38.38 0 0 0-.047-.756H3.379a.38.38 0 0 0-.047.756Z" /><path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0ZM1 8a7 7 0 1 1 14 0A7 7 0 0 1 1 8Z" /></svg>,
-      title: accessibilityPermissionLabel || 'Accessibility',
+      title: permissionLabels?.accessibility || 'Accessibility',
       completed: axAuthorized ?? false,
       action: authorizeAX,
       info: 'To connect with iMessage, Beeper briefly takes control of the Messages app when necessary.',
@@ -245,7 +260,7 @@ const ChecklistPage: React.FC<Props> = props => {
     },
     {
       icon: <svg className="icon" viewBox="0 0 496 512" height="1em" width="1em"><path d="M248 104c-53 0-96 43-96 96s43 96 96 96 96-43 96-96-43-96-96-96zm0 144c-26.5 0-48-21.5-48-48s21.5-48 48-48 48 21.5 48 48-21.5 48-48 48zm0-240C111 8 0 119 0 256s111 248 248 248 248-111 248-248S385 8 248 8zm0 448c-49.7 0-95.1-18.3-130.1-48.4 14.9-23 40.4-38.6 69.6-39.5 20.8 6.4 40.6 9.6 60.5 9.6s39.7-3.1 60.5-9.6c29.2 1 54.7 16.5 69.6 39.5-35 30.1-80.4 48.4-130.1 48.4zm162.7-84.1c-24.4-31.4-62.1-51.9-105.1-51.9-10.2 0-26 9.6-57.6 9.6-31.5 0-47.4-9.6-57.6-9.6-42.9 0-80.6 20.5-105.1 51.9C61.9 339.2 48 299.2 48 256c0-110.3 89.7-200 200-200s200 89.7 200 200c0 43.2-13.9 83.2-37.3 115.9z" /></svg>,
-      title: 'Contacts',
+      title: permissionLabels?.contacts || 'Contacts',
       completed: contactsAuthorized ?? false,
       action: authorizeContacts,
       info: 'Beeper can display names instead of phone numbers and email addresses.',
@@ -254,7 +269,7 @@ const ChecklistPage: React.FC<Props> = props => {
     },
     {
       icon: <svg className="icon" viewBox="0 0 16 16" height="1em" width="1em"><path d="M4 7V5a4 4 0 0 1 8 0v2h1a1 1 0 0 1 1 1v7H2V8a1 1 0 0 1 1-1h1Zm2 0h4V5a2 2 0 1 0-4 0v2Z" /></svg>,
-      title: REQUIRES_FULL_DISK_ACCESS ? 'Full Disk Access' : 'Messages Data',
+      title: REQUIRES_FULL_DISK_ACCESS ? permissionLabels?.['full-disk-access'] || 'Full Disk Access' : 'Messages Data',
       completed: dataAuthorized ?? false,
       action: REQUIRES_FULL_DISK_ACCESS ? authorizeFullDiskAccess : authorizeMessagesDir,
       info: REQUIRES_FULL_DISK_ACCESS
@@ -265,7 +280,7 @@ const ChecklistPage: React.FC<Props> = props => {
     },
     {
       icon: <svg className="icon" viewBox="0 0 16 16" height="1em" width="1em"><path d="M9.405 1.05c-.413-1.4-2.397-1.4-2.81 0l-.1.34a1.464 1.464 0 0 1-2.105.872l-.31-.17c-1.283-.698-2.686.705-1.987 1.987l.169.311c.446.82.023 1.841-.872 2.105l-.34.1c-1.4.413-1.4 2.397 0 2.81l.34.1a1.464 1.464 0 0 1 .872 2.105l-.17.31c-.698 1.283.705 2.686 1.987 1.987l.311-.169a1.464 1.464 0 0 1 2.105.872l.1.34c.413 1.4 2.397 1.4 2.81 0l.1-.34a1.464 1.464 0 0 1 2.105-.872l.31.17c1.283.698 2.686-.705 1.987-1.987l-.169-.311a1.464 1.464 0 0 1 .872-2.105l.34-.1c1.4-.413 1.4-2.397 0-2.81l-.34-.1a1.464 1.464 0 0 1-.872-2.105l.17-.31c.698-1.283-.705-2.686-1.987-1.987l-.311.169a1.464 1.464 0 0 1-2.105-.872l-.1-.34zM8 10.93a2.929 2.929 0 1 1 0-5.86 2.929 2.929 0 0 1 0 5.858z" /></svg>,
-      title: 'Automation',
+      title: permissionLabels?.automation || 'Automation',
       completed: automationAuthorized ?? false,
       action: authorizeAutomation,
       info: 'To connect with iMessage, Beeper briefly takes control of the Messages app when necessary.',

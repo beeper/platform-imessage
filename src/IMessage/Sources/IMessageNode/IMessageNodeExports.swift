@@ -65,8 +65,11 @@ enum IMessageNodeExports {
     ]
     dict["MacPermissions"] = try [
         // The first read loads the Privacy & Security loctable; do it off the Node actor (JS thread).
-        "getAccessibilityPermissionLabel": NodeFunction { () async in
-            await Task.detached { LocalizedStrings.accessibilityPermissionLabel }.value
+        "getPermissionLabel": NodeFunction { (type: String) async throws in
+            guard let authType = MacPermissions.AuthType(rawValue: type) else {
+                throw ErrorMessage("unknown macOS permission type: \(type)")
+            }
+            return await Task.detached { authType.label }.value
         },
         "getAuthStatus": NodeFunction { (type: String) in
             guard let authType = MacPermissions.AuthType(rawValue: type) else {
