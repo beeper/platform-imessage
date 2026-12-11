@@ -426,8 +426,8 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   sendActivityIndicator = async (type: ActivityType, hashedThreadID?: ThreadID) => {
-    if (this.sendingMessagesCount > 0 || this.fullDiskAccessWait) return
-    await this.waitForFullDiskAccess()
+    if (this.sendingMessagesCount > 0) return
+    if (REQUIRES_FULL_DISK_ACCESS && imessage.MacPermissions.getAuthStatus('full-disk-access') !== 'authorized') return
     return this.swiftPlatformAPI!.sendActivityIndicator(type, hashedThreadID)
   }
 
