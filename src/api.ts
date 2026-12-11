@@ -19,6 +19,7 @@ imessage.isLoggingEnabled = texts.isLoggingEnabled
 const SENT_ROW_COMMIT_GRACE_MS = 50
 
 const FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS = 120
+const FULL_DISK_ACCESS_BOOT_WINDOW_SECONDS = 10 * 60
 
 const ensureFullDiskAccess = (caller: 'getCurrentUser' | 'login', waitedSeconds = 0) => {
   if (!REQUIRES_FULL_DISK_ACCESS) return
@@ -116,6 +117,7 @@ export default class AppleiMessage implements PlatformAPI {
 
   private async waitForFullDiskAccess() {
     let waitedSeconds = 0
+    if (os.uptime() >= FULL_DISK_ACCESS_BOOT_WINDOW_SECONDS) return waitedSeconds
     while (REQUIRES_FULL_DISK_ACCESS && waitedSeconds < FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS && imessage.MacPermissions.getAuthStatus('full-disk-access') !== 'authorized') {
       await sleep(1_000, undefined, { signal: this.disposeController.signal })
       waitedSeconds++
