@@ -29,13 +29,10 @@ function makeAPI({ authorized = false, grantAccess = true, databaseReady = true,
       calls.push(method)
       switch (method) {
         case 'getFullDiskAccessAuthStatus': return JSON.stringify(fullDiskAccess ? 'authorized' : 'denied')
-        case 'getAccessibilityPermissionLabel':
+        case 'getPermissionLabels':
           if (labelUnavailable) throw new Error('unknown method')
-          return JSON.stringify('Test permission label')
-        case 'getContactsPermissionLabel': return JSON.stringify('Test contacts label')
-        // Labels the native addon cannot resolve fall back to English.
-        case 'getFullDiskAccessPermissionLabel':
-        case 'getAutomationPermissionLabel': throw new Error('unknown method')
+          // Labels left out fall back to English.
+          return JSON.stringify({ accessibility: 'Test permission label', contacts: 'Test contacts label' })
         case 'getAccessibilityAuthStatus': return JSON.stringify(accessibilityAuthorized ? 'authorized' : 'denied')
         case 'getContactsAuthStatus': return JSON.stringify('authorized')
         case 'askForFullDiskAccess':
@@ -182,7 +179,7 @@ describe('automation', () => {
     const { api, calls } = makeAPI({ automation: 'not determined', grantAutomation: false })
     jest.spyOn(Date, 'now').mockReturnValueOnce(0).mockReturnValue(120_000)
 
-    await auth.runAuthorizationFlow('automation', api)
+    await expect(auth.runAuthorizationFlow('automation', api)).rejects.toThrow('Authorization incomplete. Missing: automation')
 
     expect(calls).toContain('askForAutomationAccess')
     expect(spawn).toHaveBeenCalledWith('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_Automation'], { stdio: 'ignore' })
