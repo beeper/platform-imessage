@@ -19,7 +19,6 @@ imessage.isLoggingEnabled = texts.isLoggingEnabled
 const SENT_ROW_COMMIT_GRACE_MS = 50
 
 const FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS = 120
-const FULL_DISK_ACCESS_BOOT_WINDOW_SECONDS = 10 * 60
 
 const ensureFullDiskAccess = (caller: 'getCurrentUser' | 'login', waitedSeconds = 0) => {
   if (!REQUIRES_FULL_DISK_ACCESS) return
@@ -57,6 +56,8 @@ export default class AppleiMessage implements PlatformAPI {
   private eventWatchingStartInFlight?: Promise<void>
 
   private readonly disposeController = new AbortController()
+
+  private fullDiskAccessWait?: Promise<void>
 
   private applyPersistedThreadState(thread: Thread): Thread {
     const archive = this.persistence?.getThreadProp(thread.id, 'archive')
@@ -117,18 +118,22 @@ export default class AppleiMessage implements PlatformAPI {
 
   private async waitForFullDiskAccess() {
     let waitedSeconds = 0
-    if (os.uptime() >= FULL_DISK_ACCESS_BOOT_WINDOW_SECONDS) return waitedSeconds
-    while (REQUIRES_FULL_DISK_ACCESS && waitedSeconds < FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS && imessage.MacPermissions.getAuthStatus('full-disk-access') !== 'authorized') {
+    while (waitedSeconds < FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS && imessage.MacPermissions.getAuthStatus('full-disk-access') !== 'authorized') {
       await sleep(1_000, undefined, { signal: this.disposeController.signal })
       waitedSeconds++
     }
-    this.disposeController.signal.throwIfAborted()
-    return waitedSeconds
+    ensureFullDiskAccess('getCurrentUser', waitedSeconds)
   }
 
   getCurrentUser = async (): Promise<CurrentUser> => {
     // Desktop calls this while restoring saved accounts, before loading threads.
-    ensureFullDiskAccess('getCurrentUser', await this.waitForFullDiskAccess())
+    const status = REQUIRES_FULL_DISK_ACCESS ? imessage.MacPermissions.getAuthStatus('full-disk-access') : 'authorized'
+    if (status !== 'authorized') {
+      texts.log(`imsg: Full Disk Access is ${status} in getCurrentUser, waiting up to ${FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS}s before asking to reconnect (system uptime ${Math.round(os.uptime())}s)`)
+      this.fullDiskAccessWait = this.waitForFullDiskAccess()
+      this.fullDiskAccessWait.catch(() => {})
+      return undefined as unknown as CurrentUser
+    }
     const swiftAPI = this.swiftPlatformAPI!
     return parseSwiftMessageAPIJSON<CurrentUser>(await swiftAPI.getCurrentUser())
   }
@@ -269,6 +274,7 @@ export default class AppleiMessage implements PlatformAPI {
 
   getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg, excludeArchived?: boolean): Promise<PaginatedWithCursors<Thread>> => {
     texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
+    await this.fullDiskAccessWait
     if (texts.isLoggingEnabled) console.time('imsg getThreads')
     let page = await this.getThreadsPage(folderName, pagination)
     if (folderName === 'normal' && !pagination?.cursor) {
@@ -286,6 +292,7 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   getMessages = async (hashedThreadID: ThreadID, pagination?: PaginationArg): Promise<Paginated<Message>> => {
+    await this.fullDiskAccessWait
     const swiftAPI = this.swiftPlatformAPI!
     const response = parseSwiftMessageAPIJSON<Paginated<Message>>(await swiftAPI.getMessages(
       hashedThreadID,
