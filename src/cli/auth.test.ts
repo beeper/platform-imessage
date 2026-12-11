@@ -32,6 +32,10 @@ function makeAPI({ authorized = false, grantAccess = true, databaseReady = true,
         case 'getAccessibilityPermissionLabel':
           if (labelUnavailable) throw new Error('unknown method')
           return JSON.stringify('Test permission label')
+        case 'getContactsPermissionLabel': return JSON.stringify('Test contacts label')
+        // Labels the native addon cannot resolve fall back to English.
+        case 'getFullDiskAccessPermissionLabel':
+        case 'getAutomationPermissionLabel': throw new Error('unknown method')
         case 'getAccessibilityAuthStatus': return JSON.stringify(accessibilityAuthorized ? 'authorized' : 'denied')
         case 'getContactsAuthStatus': return JSON.stringify('authorized')
         case 'askForFullDiskAccess':
@@ -237,4 +241,9 @@ describe('macOS 26 and earlier', () => {
       expect(console.log).toHaveBeenCalledWith('  [ok] Messages.app Setup - Messages.app appears ready to use.')
     }
   })
+})
+
+test('uses the System Settings labels for the other permissions', async () => {
+  await auth.runAuthorizationFlow('contacts', makeAPI().api)
+  expect(console.log).toHaveBeenCalledWith('  [ok] Test contacts label - Contacts lookups are available.')
 })

@@ -6,13 +6,19 @@ public enum LocalizedStrings {
     private static let notificationCenterApp = Bundle(path: "/System/Library/CoreServices/NotificationCenter.app")!
     private static let imSharedUtilitiesFramework = Bundle(path: "/System/iOSSupport/System/Library/PrivateFrameworks/IMSharedUtilities.framework")!
 
-    public static let accessibilityPermissionLabel: String = {
-        let fallback = "Accessibility"
-        guard let privacySettings = Bundle(path: "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex") else {
-            return fallback
-        }
-        return strings(in: privacySettings, table: "Localizable", languages: systemSettingsLanguages, value: fallback)("ACCESSIBILITY")
-    }()
+    private static let privacySettings = Bundle(path: "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex")
+
+    /// Title of a service in System Settings > Privacy & Security (keys from SecurityPrivacyExtension's Localizable table).
+    private static func privacySettingsString(_ key: String, fallback: String) -> String {
+        guard let privacySettings else { return fallback }
+        return strings(in: privacySettings, table: "Localizable", languages: systemSettingsLanguages, value: fallback)(key)
+    }
+
+    public static let accessibilityPermissionLabel = privacySettingsString("ACCESSIBILITY", fallback: "Accessibility")
+    public static let contactsPermissionLabel = privacySettingsString("CONTACTS", fallback: "Contacts")
+    /// kTCCServiceSystemPolicyAllFiles
+    public static let fullDiskAccessPermissionLabel = privacySettingsString("ALL_FILES", fallback: "Full Disk Access")
+    public static let automationPermissionLabel = privacySettingsString("AUTOMATION", fallback: "Automation")
 
     // Resolve in the languages of the app that shows the string, not this process's: the CLI/host
     // app may lack the user's language, and the user can set a per-app language.

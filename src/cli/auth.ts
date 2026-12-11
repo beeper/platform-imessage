@@ -35,6 +35,9 @@ type ProxiedAuthMethod =
   | 'canAccessMessagesDir'
   | 'confirmUNCPrompt'
   | 'getAccessibilityPermissionLabel'
+  | 'getContactsPermissionLabel'
+  | 'getFullDiskAccessPermissionLabel'
+  | 'getAutomationPermissionLabel'
   | 'getAccessibilityAuthStatus'
   | 'getContactsAuthStatus'
   | 'getFullDiskAccessAuthStatus'
@@ -116,21 +119,37 @@ async function getAuthStatus(deps: Deps, authType: NativeMacPermissionAuthType):
   return callProxied<NativeMacPermissionAuthStatus>(deps, methods[authType])
 }
 
+async function getPermissionLabels(deps: Deps, authTypes: readonly NativeMacPermissionAuthType[]) {
+  const methods = {
+    accessibility: 'getAccessibilityPermissionLabel',
+    contacts: 'getContactsPermissionLabel',
+    'full-disk-access': 'getFullDiskAccessPermissionLabel',
+    automation: 'getAutomationPermissionLabel',
+  } as const satisfies Record<NativeMacPermissionAuthType, ProxiedAuthMethod>
+  const labels: Partial<Record<NativeMacPermissionAuthType, string>> = {}
+  await Promise.all(authTypes.map(async authType => {
+    // A display label must not fail the permission check (e.g. an older native addon without this export).
+    labels[authType] = await callProxied<string>(deps, methods[authType]).catch(() => undefined)
+  }))
+  return labels
+}
+
 async function getAuthorizationStatuses(
   deps: Deps,
   only?: readonly CliAuthorizationStatusKey[],
 ): Promise<CliAuthorizationStatus[]> {
   const wants = (key: CliAuthorizationStatusKey) => !only || only.includes(key)
-  const [axStatus, axTitle, contactsStatus, fullDiskAccessStatus, messagesDirOk, automationAuthStatus] = await Promise.all([
+  const [axStatus, labels, contactsStatus, fullDiskAccessStatus, messagesDirOk, automationAuthStatus] = await Promise.all([
     wants('accessibility') ? getAuthStatus(deps, 'accessibility') : undefined,
-    // A display label must not fail the permission check (e.g. an older native addon without this export).
-    wants('accessibility') ? callProxied<string>(deps, 'getAccessibilityPermissionLabel').catch(() => statusTitles.accessibility) : '',
+    getPermissionLabels(deps, (['accessibility', 'contacts', 'full-disk-access', 'automation'] as const).filter(wants)),
     wants('contacts') ? getAuthStatus(deps, 'contacts') : undefined,
     wants('full-disk-access') || (REQUIRES_FULL_DISK_ACCESS && wants('messages-app-setup')) ? getAuthStatus(deps, 'full-disk-access') : undefined,
     wants('messages-data') || (!REQUIRES_FULL_DISK_ACCESS && wants('messages-app-setup')) ? callProxied<boolean>(deps, 'canAccessMessagesDir') : false,
     wants('automation') ? getAuthStatus(deps, 'automation') : undefined,
   ])
 
+  const titleOf = (key: NativeMacPermissionAuthType) => labels[key] || statusTitles[key]
+  const axTitle = titleOf('accessibility')
   const statuses: CliAuthorizationStatus[] = []
 
   if (wants('accessibility')) {
@@ -151,6 +170,7 @@ async function getAuthorizationStatuses(
       ok,
       ok ? 'Contacts lookups are available.'
         : 'Allow Contacts access if you want contact-name lookups from the CLI.',
+      titleOf('contacts'),
     ))
   }
 
@@ -160,7 +180,8 @@ async function getAuthorizationStatuses(
       'full-disk-access',
       ok,
       ok ? 'The CLI can read protected Messages settings.'
-        : 'Enable your current Terminal app in System Settings > Privacy & Security > Full Disk Access.',
+        : `Enable your current Terminal app in System Settings > Privacy & Security > ${titleOf('full-disk-access')}.`,
+      titleOf('full-disk-access'),
     ))
   }
 
@@ -169,7 +190,7 @@ async function getAuthorizationStatuses(
     statuses.push(makeStatus('messages-data', messagesDirOk, detail))
   }
 
-  if (wants('automation')) statuses.push(automationStatus(automationAuthStatus!))
+  if (wants('automation')) statuses.push({ ...automationStatus(automationAuthStatus!), title: titleOf('automation') })
 
   if (wants('messages-app-setup')) {
     const authorized = REQUIRES_FULL_DISK_ACCESS ? fullDiskAccessStatus === 'authorized' : messagesDirOk
