@@ -11,14 +11,16 @@ type AuthApi = Pick<PlatformAPI, 'getAsset'>
 export const DATA_AUTHORIZATION_REQUIREMENT = REQUIRES_FULL_DISK_ACCESS ? 'full-disk-access' : 'messages-data'
 export const AUTHORIZATION_REQUIREMENTS = ['accessibility', 'contacts', DATA_AUTHORIZATION_REQUIREMENT] as const
 
-// `automation` is not a preflight requirement: commands request it lazily when
-// they first send Apple Events. It remains a valid target for `authorize` and
-// is included when running `authorize all`.
-export const AUTHORIZATION_TARGETS = ['all', ...AUTHORIZATION_REQUIREMENTS, 'automation'] as const
+// `automation` is not a preflight requirement: only the OSA fast path for sending
+// uses it, and sends fall back to UI automation without it. It remains a valid
+// target for `authorize` and is included when running `authorize all`.
+const AUTHORIZABLE_PERMISSIONS = [...AUTHORIZATION_REQUIREMENTS, 'automation'] as const
+export const AUTHORIZATION_TARGETS = ['all', ...AUTHORIZABLE_PERMISSIONS] as const
 
 export type CliAuthorizationRequirement = typeof AUTHORIZATION_REQUIREMENTS[number]
+type CliAuthorizablePermission = typeof AUTHORIZABLE_PERMISSIONS[number]
 type CliAuthorizationTarget = typeof AUTHORIZATION_TARGETS[number]
-type CliAuthorizationStatusKey = CliAuthorizationRequirement | 'automation' | 'messages-app-setup'
+type CliAuthorizationStatusKey = CliAuthorizablePermission | 'messages-app-setup'
 
 type CliAuthorizationStatus = {
   key: CliAuthorizationStatusKey
@@ -34,10 +36,7 @@ type ProxiedAuthMethod =
   | 'askForMessagesDirAccess'
   | 'canAccessMessagesDir'
   | 'confirmUNCPrompt'
-  | 'getAccessibilityPermissionLabel'
-  | 'getContactsPermissionLabel'
-  | 'getFullDiskAccessPermissionLabel'
-  | 'getAutomationPermissionLabel'
+  | 'getPermissionLabels'
   | 'getAccessibilityAuthStatus'
   | 'getContactsAuthStatus'
   | 'getFullDiskAccessAuthStatus'
@@ -46,17 +45,6 @@ type ProxiedAuthMethod =
   | 'startSysPrefsOnboarding'
   | 'stopSysPrefsOnboarding'
 
-type Deps = { api: AuthApi }
-
-async function loadDeps(api: AuthApi): Promise<Deps> {
-  return { api }
-}
-
-async function callProxied<T>({ api }: Deps, method: ProxiedAuthMethod): Promise<T> {
-  const response = await api.getAsset?.(undefined, 'proxied', method)
-  return JSON.parse(response as string) as T
-}
-
 const statusTitles: Record<CliAuthorizationStatusKey, string> = {
   accessibility: 'Accessibility',
   contacts: 'Contacts',
@@ -64,6 +52,29 @@ const statusTitles: Record<CliAuthorizationStatusKey, string> = {
   'messages-data': 'Messages Data',
   automation: 'Automation',
   'messages-app-setup': 'Messages.app Setup',
+}
+
+type Deps = { api: AuthApi, getStatusTitles: () => Promise<Record<CliAuthorizationStatusKey, string>> }
+
+async function loadDeps(api: AuthApi): Promise<Deps> {
+  let titles: Promise<Record<CliAuthorizationStatusKey, string>> | undefined
+  const deps: Deps = {
+    api,
+    // Status titles, using System Settings' localized names for the macOS permissions. Fetched once per run.
+    getStatusTitles: () => {
+      titles ??= callProxied<Partial<Record<NativeMacPermissionAuthType, string>>>(deps, 'getPermissionLabels')
+        // A display label must not fail the permission check (e.g. an older native addon without this export).
+        .catch(() => ({}))
+        .then(labels => ({ ...statusTitles, ...labels }))
+      return titles
+    },
+  }
+  return deps
+}
+
+async function callProxied<T>({ api }: Deps, method: ProxiedAuthMethod): Promise<T> {
+  const response = await api.getAsset?.(undefined, 'proxied', method)
+  return JSON.parse(response as string) as T
 }
 
 function parseTarget(value: string | undefined): CliAuthorizationTarget {
@@ -76,7 +87,7 @@ const makeStatus = (
   key: CliAuthorizationStatusKey,
   authorized: boolean,
   detail: string,
-  title = statusTitles[key],
+  title: string,
 ): CliAuthorizationStatus => ({ key, title, authorized, detail })
 
 const findStatus = (statuses: readonly CliAuthorizationStatus[], key: CliAuthorizationStatusKey) =>
@@ -99,15 +110,7 @@ async function pollForAuthorization(
   } while (true)
 }
 
-const AUTOMATION_SETTINGS_HINT = 'Enable Messages under your current Terminal app in System Settings > Privacy & Security > Automation.'
-
-// macOS reports "not determined" both before the first prompt and whenever
-// Messages.app is not running, so only `denied` means the prompt cannot help.
-const automationStatus = (status: NativeMacPermissionAuthStatus) => {
-  if (status === 'authorized') return makeStatus('automation', true, 'Apple Events access to Messages.app is available.')
-  if (status === 'denied') return makeStatus('automation', false, `Automation was denied. ${AUTOMATION_SETTINGS_HINT}`)
-  return makeStatus('automation', false, 'Not yet granted.')
-}
+const automationSettingsHint = (title: string) => `Enable Messages under your current Terminal app in System Settings > Privacy & Security > ${title}.`
 
 async function getAuthStatus(deps: Deps, authType: NativeMacPermissionAuthType): Promise<NativeMacPermissionAuthStatus> {
   const methods = {
@@ -119,86 +122,75 @@ async function getAuthStatus(deps: Deps, authType: NativeMacPermissionAuthType):
   return callProxied<NativeMacPermissionAuthStatus>(deps, methods[authType])
 }
 
-async function getPermissionLabels(deps: Deps, authTypes: readonly NativeMacPermissionAuthType[]) {
-  const methods = {
-    accessibility: 'getAccessibilityPermissionLabel',
-    contacts: 'getContactsPermissionLabel',
-    'full-disk-access': 'getFullDiskAccessPermissionLabel',
-    automation: 'getAutomationPermissionLabel',
-  } as const satisfies Record<NativeMacPermissionAuthType, ProxiedAuthMethod>
-  const labels: Partial<Record<NativeMacPermissionAuthType, string>> = {}
-  await Promise.all(authTypes.map(async authType => {
-    // A display label must not fail the permission check (e.g. an older native addon without this export).
-    labels[authType] = await callProxied<string>(deps, methods[authType]).catch(() => undefined)
-  }))
-  return labels
-}
-
 async function getAuthorizationStatuses(
   deps: Deps,
   only?: readonly CliAuthorizationStatusKey[],
 ): Promise<CliAuthorizationStatus[]> {
   const wants = (key: CliAuthorizationStatusKey) => !only || only.includes(key)
-  const [axStatus, labels, contactsStatus, fullDiskAccessStatus, messagesDirOk, automationAuthStatus] = await Promise.all([
+  const [axStatus, titles, contactsStatus, fullDiskAccessStatus, messagesDirOk, automationAuthStatus] = await Promise.all([
     wants('accessibility') ? getAuthStatus(deps, 'accessibility') : undefined,
-    getPermissionLabels(deps, (['accessibility', 'contacts', 'full-disk-access', 'automation'] as const).filter(wants)),
+    // Only the macOS permissions have System Settings names; skip the lookup when none is wanted.
+    (['accessibility', 'contacts', 'full-disk-access', 'automation'] as const).some(wants) ? deps.getStatusTitles() : statusTitles,
     wants('contacts') ? getAuthStatus(deps, 'contacts') : undefined,
     wants('full-disk-access') || (REQUIRES_FULL_DISK_ACCESS && wants('messages-app-setup')) ? getAuthStatus(deps, 'full-disk-access') : undefined,
     wants('messages-data') || (!REQUIRES_FULL_DISK_ACCESS && wants('messages-app-setup')) ? callProxied<boolean>(deps, 'canAccessMessagesDir') : false,
     wants('automation') ? getAuthStatus(deps, 'automation') : undefined,
   ])
 
-  const titleOf = (key: NativeMacPermissionAuthType) => labels[key] || statusTitles[key]
-  const axTitle = titleOf('accessibility')
+  const status = (key: CliAuthorizationStatusKey, authorized: boolean, detail: string) => makeStatus(key, authorized, detail, titles[key])
   const statuses: CliAuthorizationStatus[] = []
 
   if (wants('accessibility')) {
     const ok = axStatus === 'authorized'
-    statuses.push(makeStatus(
+    statuses.push(status(
       'accessibility',
       ok,
       ok ? 'Your current Terminal app can control Messages.app.'
-        : `Enable your current Terminal app in System Settings > Privacy & Security > ${axTitle}.`,
-      axTitle,
+        : `Enable your current Terminal app in System Settings > Privacy & Security > ${titles.accessibility}.`,
     ))
   }
 
   if (wants('contacts')) {
     const ok = contactsStatus === 'authorized'
-    statuses.push(makeStatus(
+    statuses.push(status(
       'contacts',
       ok,
       ok ? 'Contacts lookups are available.'
         : 'Allow Contacts access if you want contact-name lookups from the CLI.',
-      titleOf('contacts'),
     ))
   }
 
   if (wants('full-disk-access')) {
     const ok = fullDiskAccessStatus === 'authorized'
-    statuses.push(makeStatus(
+    statuses.push(status(
       'full-disk-access',
       ok,
       ok ? 'The CLI can read protected Messages settings.'
-        : `Enable your current Terminal app in System Settings > Privacy & Security > ${titleOf('full-disk-access')}.`,
-      titleOf('full-disk-access'),
+        : `Enable your current Terminal app in System Settings > Privacy & Security > ${titles['full-disk-access']}.`,
     ))
   }
 
   if (wants('messages-data')) {
     const detail = messagesDirOk ? 'The CLI can read your local Messages data.' : 'The CLI cannot read ~/Library/Messages yet.'
-    statuses.push(makeStatus('messages-data', messagesDirOk, detail))
+    statuses.push(status('messages-data', messagesDirOk, detail))
   }
 
-  if (wants('automation')) statuses.push({ ...automationStatus(automationAuthStatus!), title: titleOf('automation') })
+  if (wants('automation')) {
+    // macOS reports "not determined" both before the first prompt and whenever
+    // Messages.app is not running, so only `denied` means the prompt cannot help.
+    let detail = 'Not yet granted.'
+    if (automationAuthStatus === 'authorized') detail = 'Apple Events access to Messages.app is available.'
+    else if (automationAuthStatus === 'denied') detail = `Automation was denied. ${automationSettingsHint(titles.automation)}`
+    statuses.push(status('automation', automationAuthStatus === 'authorized', detail))
+  }
 
   if (wants('messages-app-setup')) {
     const authorized = REQUIRES_FULL_DISK_ACCESS ? fullDiskAccessStatus === 'authorized' : messagesDirOk
     const setup = authorized && await callProxied<boolean>(deps, 'isMessagesAppSetup').catch(() => false)
     let detail = 'Open Messages.app and finish account setup before connecting.'
-    if (!authorized) detail = `Grant ${statusTitles[DATA_AUTHORIZATION_REQUIREMENT]} first to verify whether Messages.app is set up.`
+    if (!authorized) detail = `Grant ${titles[DATA_AUTHORIZATION_REQUIREMENT]} first to verify whether Messages.app is set up.`
     else if (setup) detail = 'Messages.app appears ready to use.'
-    statuses.push(makeStatus('messages-app-setup', setup, detail))
+    statuses.push(status('messages-app-setup', setup, detail))
   }
 
   return statuses
@@ -281,36 +273,36 @@ async function authorizeAutomation(deps: Deps) {
   }
 
   if (await getAuthStatus(deps, 'automation') === 'denied') {
-    console.log(`  note: Opening System Settings. ${AUTOMATION_SETTINGS_HINT}`)
+    console.log(`  note: Opening System Settings. ${automationSettingsHint((await deps.getStatusTitles()).automation)}`)
     openSystemSecurityPrefs('Privacy_Automation')
     await pollForAuthorization(deps, 'automation')
   }
 }
 
-async function authorizeRequirement(requirement: CliAuthorizationRequirement, deps: Deps) {
+async function authorizeRequirement(requirement: CliAuthorizablePermission, deps: Deps) {
   switch (requirement) {
     case 'accessibility': await authorizeAccessibility(deps); return
     case 'contacts': await authorizeContacts(deps); return
     case 'messages-data': await authorizeMessagesData(deps); return
-    case 'full-disk-access': await authorizeFullDiskAccess(deps)
+    case 'full-disk-access': await authorizeFullDiskAccess(deps); return
+    case 'automation': await authorizeAutomation(deps)
     // no default
   }
 }
 
 function resolveTarget(target: CliAuthorizationTarget): {
-  checkable: readonly CliAuthorizationRequirement[]
+  checkable: readonly CliAuthorizablePermission[]
   printKeys: readonly CliAuthorizationStatusKey[]
 } {
   switch (target) {
-    case 'all': return { checkable: AUTHORIZATION_REQUIREMENTS, printKeys: [...AUTHORIZATION_REQUIREMENTS, 'automation', 'messages-app-setup'] }
-    case 'automation': return { checkable: [], printKeys: ['automation'] }
+    case 'all': return { checkable: AUTHORIZABLE_PERMISSIONS, printKeys: [...AUTHORIZABLE_PERMISSIONS, 'messages-app-setup'] }
     case 'full-disk-access': return { checkable: [target], printKeys: [target, 'messages-app-setup'] }
     default: return { checkable: [target], printKeys: [target] }
   }
 }
 
 // Refresh setup readiness after either form of data access is granted.
-const keysImpactedBy = (requirement: CliAuthorizationRequirement): readonly CliAuthorizationStatusKey[] => {
+const keysImpactedBy = (requirement: CliAuthorizablePermission): readonly CliAuthorizationStatusKey[] => {
   if (requirement === 'full-disk-access' || requirement === 'messages-data') return [requirement, 'messages-app-setup']
   return [requirement]
 }
@@ -320,7 +312,6 @@ export async function runAuthorizationFlow(
   api: AuthApi,
 ): Promise<void> {
   const { checkable, printKeys } = resolveTarget(parseTarget(rawTarget))
-  const includeAutomation = printKeys.includes('automation')
   const printStatuses = (statuses: CliAuthorizationStatus[]) =>
     statuses.forEach(s => console.log(formatStatusLine(s)))
 
@@ -348,14 +339,6 @@ export async function runAuthorizationFlow(
     const updated = findStatus(statuses, requirement)!
     console.log(formatStatusLine(updated))
     if (!updated.authorized) break
-  }
-
-  if (includeAutomation && !findStatus(statuses, 'automation')!.authorized) {
-    console.log(`\nRequesting ${statusTitles.automation}...`)
-    await authorizeAutomation(deps)
-    const updates = await getAuthorizationStatuses(deps, ['automation'])
-    applyUpdates(updates)
-    console.log(formatStatusLine(updates[0]))
   }
 
   console.log('\nFinal authorization status:')
