@@ -92,6 +92,7 @@ private enum AuthorizationRequirement: String {
     case contacts
     case messagesData = "messages-data"
     case fullDiskAccess = "full-disk-access"
+    case automation
 
     var title: String {
         switch self {
@@ -99,6 +100,7 @@ private enum AuthorizationRequirement: String {
         case .contacts: return MacPermissions.AuthType.contacts.label
         case .messagesData: return "Messages Data"
         case .fullDiskAccess: return MacPermissions.AuthType.fullDiskAccess.label
+        case .automation: return MacPermissions.AuthType.automation.label
         }
     }
 
@@ -116,6 +118,14 @@ private enum AuthorizationRequirement: String {
         case .fullDiskAccess:
             let ok = MacPermissions.getAuthStatus(.fullDiskAccess) == .authorized
             return (ok, ok ? "The CLI can read protected Messages settings." : "Enable your current Terminal app in System Settings > Privacy & Security > \(title).")
+        case .automation:
+            // macOS reports "not determined" both before the first prompt and whenever
+            // Messages.app is not running, so only `denied` means the prompt cannot help.
+            switch MacPermissions.getAuthStatus(.automation) {
+            case .authorized: return (true, "Apple Events access to Messages.app is available.")
+            case .denied: return (false, "Automation was denied. \(automationSettingsHint)")
+            default: return (false, "Not yet granted.")
+            }
         }
     }
 
@@ -142,8 +152,27 @@ private enum AuthorizationRequirement: String {
             _ = await pollAuthorization(timeout: 120) {
                 MacPermissions.getAuthStatus(.fullDiskAccess) == .authorized
             }
+        case .automation:
+            // Once Automation is denied macOS will not prompt again, so open System Settings instead.
+            if MacPermissions.getAuthStatus(.automation) != .denied {
+                do {
+                    try await MacPermissions.askForAutomationAccess()
+                } catch {
+                    print("  note: Automation prompt failed: \(error)")
+                }
+            }
+            guard MacPermissions.getAuthStatus(.automation) == .denied else { return }
+            print("  note: Opening System Settings. \(automationSettingsHint)")
+            MacPermissions.openAutomationSettings()
+            _ = await pollAuthorization(timeout: 120) {
+                MacPermissions.getAuthStatus(.automation) == .authorized
+            }
         }
     }
+}
+
+private var automationSettingsHint: String {
+    "Enable Messages under your current Terminal app in System Settings > Privacy & Security > \(MacPermissions.AuthType.automation.label)."
 }
 
 private struct RunnerOptions {
@@ -464,7 +493,7 @@ private final class Runner {
             let authTarget = missingSetup.count > 1 ? "all" : dataAuthorizationRequirement.rawValue
             print("imessage-cli requires certain permissions to function. Launching authorization flow...")
             // Optional setup permissions must not prevent Messages authorization or opening the shell.
-            try await runAuthorizationFlow(target: authTarget, optionalRequirements: [.accessibility, .contacts])
+            try await runAuthorizationFlow(target: authTarget, optionalRequirements: [.accessibility, .contacts, .automation])
         }
 
         guard await canAccessMessagesDir() else {
@@ -502,6 +531,8 @@ private final class Runner {
 }
 
 private let dataAuthorizationRequirement: AuthorizationRequirement = MacPermissions.requiresFullDiskAccess ? .fullDiskAccess : .messagesData
+// Automation is never a command requirement: only the OSA fast path for sending uses it,
+// and sends fall back to UI automation without it.
 private let authorizationTargets = ["all", "accessibility", "contacts", dataAuthorizationRequirement.rawValue, "automation"]
 private let readOnlyAuth: [AuthorizationRequirement] = [dataAuthorizationRequirement]
 private let mutatingAuth: [AuthorizationRequirement] = [dataAuthorizationRequirement, .accessibility]
@@ -1579,11 +1610,6 @@ private func runAuthorizationFlow(target rawTarget: String?, optionalRequirement
     }
 
     for name in names {
-        if name == "automation" {
-            let ok = await authorizeAutomation()
-            print("  \(ok ? "[ok]" : "[ ]") Automation - \(ok ? "Apple Events access to Messages.app is available." : "Automation was denied. \(automationSettingsHint)")")
-            continue
-        }
         guard authorizationTargets.contains(name), let req = AuthorizationRequirement(rawValue: name) else {
             throw CLIError("unknown authorization target \"\(name)\".\nusage: authorize [\(authorizationTargets.joined(separator: "|"))]")
         }
@@ -1604,30 +1630,6 @@ private func runAuthorizationFlow(target rawTarget: String?, optionalRequirement
     }
     if names.contains(AuthorizationRequirement.fullDiskAccess.rawValue), !(await canAccessMessagesDir()) {
         throw CLIError("Full Disk Access is enabled, but the Messages database is unavailable. Open Messages.app and finish setup, then restart your Terminal app if needed.")
-    }
-}
-
-private let automationSettingsHint = "Enable Messages under your current Terminal app in System Settings > Privacy & Security > Automation."
-
-// macOS reports "not determined" both before the first prompt and whenever
-// Messages.app is not running, so only `denied` means the prompt cannot help.
-private func authorizeAutomation() async -> Bool {
-    let status = MacPermissions.getAuthStatus(.automation)
-    if status == .authorized { return true }
-    if status != .denied {
-        print("  Requesting Automation...")
-        do {
-            try await MacPermissions.askForAutomationAccess()
-        } catch {
-            print("  note: Automation prompt failed: \(error)")
-        }
-    }
-    let promptedStatus = MacPermissions.getAuthStatus(.automation)
-    guard promptedStatus == .denied else { return promptedStatus == .authorized }
-    print("  note: Opening System Settings. \(automationSettingsHint)")
-    await MainActor.run { MacPermissions.openAutomationSettings() }
-    return await pollAuthorization(timeout: 120) {
-        MacPermissions.getAuthStatus(.automation) == .authorized
     }
 }
 
