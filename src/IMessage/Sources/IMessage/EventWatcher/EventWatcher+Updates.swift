@@ -313,13 +313,15 @@ extension EventWatcher {
     }
 
     private enum MessageUpdateKind {
-        case full, read
+        case full, hydration, read
 
         init?(_ change: UpdatedMessageChange) {
             // Full patches dominate read receipts: a same-tick edit/hydration+read
             // replaces stale merged message state in one update event.
-            if change.wasEdited || change.isHydrationUpdate {
+            if change.wasEdited {
                 self = .full
+            } else if change.isHydrationUpdate {
+                self = .hydration
             } else if change.wasRead {
                 self = .read
             } else {
@@ -329,10 +331,15 @@ extension EventWatcher {
 
         func patch(for message: PlatformSDK.Message) -> JSONObject? {
             switch self {
-            case .full:
+            case .full, .hydration:
                 var patch = message.jsonObject
                 if message.isSender == true, message.sendStatus == nil {
                     patch["sendStatus"] = NSNull()
+                }
+                if self == .hydration {
+                    for key in ["timestamp", "sortKey", "cursor"] {
+                        patch.removeValue(forKey: key)
+                    }
                 }
                 return patch
             case .read:
