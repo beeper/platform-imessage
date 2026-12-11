@@ -55,6 +55,8 @@ export default class AppleiMessage implements PlatformAPI {
 
   private pendingThreadWrites = new Map<ThreadID, Set<Promise<unknown>>>()
 
+  private pendingSends = new WeakSet<Promise<unknown>>()
+
   private archiveRequests = new Map<ThreadID, number>()
 
   private lifetime?: object
@@ -345,8 +347,11 @@ export default class AppleiMessage implements PlatformAPI {
     return write
   }
 
-  sendMessage = (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> =>
-    this.trackPendingWrite(hashedThreadID, this.sendMessageNow(hashedThreadID, content, options))
+  sendMessage = (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> => {
+    const send = this.trackPendingWrite(hashedThreadID, this.sendMessageNow(hashedThreadID, content, options))
+    this.pendingSends.add(send)
+    return send
+  }
 
   private sendMessageNow = async (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> => {
     // if (IS_TAHOE_OR_UP && options.quotedMessageID) throw Error('replies are not supported on macOS Tahoe')
@@ -612,36 +617,45 @@ export default class AppleiMessage implements PlatformAPI {
       const pendingWrites = this.pendingThreadWrites.get(hashedThreadID)
       if (pendingWrites?.size) {
         texts.log(`imsg/archive/${hashedThreadID}: waiting for ${pendingWrites.size} pending send(s) or reaction(s)`)
-        const results = await Promise.allSettled([...pendingWrites])
+        const writes = [...pendingWrites]
+        const results = await Promise.allSettled(writes)
         await sleep(SENT_ROW_COMMIT_GRACE_MS)
-        if (results.some(result => result.status === 'rejected')) {
-          texts.log(`imsg/archive/${hashedThreadID}: a send or reaction made before archiving failed, keeping the chat in the inbox`)
+        if (results.some((result, index) => result.status === 'rejected' && this.pendingSends.has(writes[index]))) {
+          texts.log(`imsg/archive/${hashedThreadID}: a send made before archiving failed, keeping the chat in the inbox`)
           if (isCurrent()) this.syncArchive(hashedThreadID, undefined)
           return
         }
       }
 
-      const chat = await this.getThread(hashedThreadID)
-      if (!chat) {
-        texts.log(`imsg/archive/${hashedThreadID}: chat not found in iMessage, deleting from Beeper`)
-        this.onEvent?.([{
-          type: ServerEventType.STATE_SYNC,
-          objectName: 'thread',
-          mutationType: 'delete',
-          entries: [hashedThreadID],
-          objectIDs: {},
-        }])
+      let now: Date
+      let unsentMessages: Message[]
+      try {
+        const chat = await this.getThread(hashedThreadID)
+        if (!chat) {
+          texts.log(`imsg/archive/${hashedThreadID}: chat not found in iMessage, deleting from Beeper`)
+          this.onEvent?.([{
+            type: ServerEventType.STATE_SYNC,
+            objectName: 'thread',
+            mutationType: 'delete',
+            entries: [hashedThreadID],
+            objectIDs: {},
+          }])
+          return
+        }
+
+        // Archive cutoff is `now`, not the DB's latest-message date: the renderer
+        // un-archives when its cached latest-message sortKey exceeds
+        // `isArchivedUpToOrder`, and its cache can outrun the DB when a message
+        // was deleted for all devices (gone from `chat_message_join`) — we don't
+        // observe those deletions, so `now` is the only value guaranteed to cover
+        // anything still cached.
+        now = new Date()
+        unsentMessages = (await this.getMessages(hashedThreadID)).items.filter(isSendPending)
+      } catch (error) {
+        texts.error(`imsg/archive/${hashedThreadID}: checking the chat before archiving failed, archiving now:`, error)
+        if (isCurrent()) this.syncArchive(hashedThreadID, new Date())
         return
       }
-
-      // Archive cutoff is `now`, not the DB's latest-message date: the renderer
-      // un-archives when its cached latest-message sortKey exceeds
-      // `isArchivedUpToOrder`, and its cache can outrun the DB when a message
-      // was deleted for all devices (gone from `chat_message_join`) — we don't
-      // observe those deletions, so `now` is the only value guaranteed to cover
-      // anything still cached.
-      const now = new Date()
-      const unsentMessages = (await this.getMessages(hashedThreadID)).items.filter(isSendPending)
       if (!isCurrent()) {
         texts.log(`imsg/archive/${hashedThreadID}: a newer archive or unarchive came in while this one waited, skipping`)
         return
