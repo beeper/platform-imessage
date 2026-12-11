@@ -93,7 +93,7 @@ test('an account recovers after FDA is granted and requires reauthorization if i
   await expect(api.getCurrentUser()).resolves.toEqual(currentUser)
 
   permissions.getAuthStatus.mockReturnValue('denied')
-  await expect(api.getCurrentUser()).resolves.toBeUndefined()
+  await expect(api.getCurrentUser()).resolves.toEqual(currentUser)
   await expect(api.getThreads('normal')).rejects.toBeInstanceOf(ReAuthError)
   expect(nativeAPI.getCurrentUser).toHaveBeenCalledTimes(1)
 })

@@ -20,12 +20,14 @@ const SENT_ROW_COMMIT_GRACE_MS = 50
 
 const FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS = 120
 
-const ensureFullDiskAccess = (caller: 'getCurrentUser' | 'login', waitedSeconds = 0) => {
+const FULL_DISK_ACCESS_REQUIRED = 'Full Disk Access is required for iMessage. Reconnect and enable Beeper in System Settings > Privacy & Security > Full Disk Access.'
+
+const ensureFullDiskAccess = (caller: string, waitedSeconds = 0) => {
   if (!REQUIRES_FULL_DISK_ACCESS) return
   const status = imessage.MacPermissions.getAuthStatus('full-disk-access')
   if (status !== 'authorized') {
     texts.log(`imsg: Full Disk Access is ${status} in ${caller} after waiting ${waitedSeconds}s, asking to reconnect (system uptime ${Math.round(os.uptime())}s)`)
-    throw new ReAuthError('Full Disk Access is required for iMessage. Reconnect and enable Beeper in System Settings > Privacy & Security > Full Disk Access.')
+    throw new ReAuthError(FULL_DISK_ACCESS_REQUIRED)
   }
   if (waitedSeconds) texts.log(`imsg: Full Disk Access is authorized in ${caller} after waiting ${waitedSeconds}s (system uptime ${Math.round(os.uptime())}s)`)
 }
@@ -58,6 +60,10 @@ export default class AppleiMessage implements PlatformAPI {
   private readonly disposeController = new AbortController()
 
   private fullDiskAccessWait?: Promise<void>
+
+  private fullDiskAccessTimedOut = false
+
+  private lastCurrentUser?: CurrentUser
 
   private applyPersistedThreadState(thread: Thread): Thread {
     const archive = this.persistence?.getThreadProp(thread.id, 'archive')
@@ -116,26 +122,43 @@ export default class AppleiMessage implements PlatformAPI {
     texts.log('imsg: validated Messages database access')
   }
 
-  private async waitForFullDiskAccess() {
+  private async pollFullDiskAccess() {
+    texts.log(`imsg: Full Disk Access is not authorized, waiting up to ${FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS}s before asking to reconnect (system uptime ${Math.round(os.uptime())}s)`)
     let waitedSeconds = 0
     while (waitedSeconds < FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS && imessage.MacPermissions.getAuthStatus('full-disk-access') !== 'authorized') {
       await sleep(1_000, undefined, { signal: this.disposeController.signal })
       waitedSeconds++
     }
-    ensureFullDiskAccess('getCurrentUser', waitedSeconds)
+    try {
+      ensureFullDiskAccess('restored account', waitedSeconds)
+    } catch (error) {
+      this.fullDiskAccessTimedOut = true
+      throw error
+    }
+  }
+
+  private async waitForFullDiskAccess() {
+    if (!REQUIRES_FULL_DISK_ACCESS || imessage.MacPermissions.getAuthStatus('full-disk-access') === 'authorized') {
+      this.fullDiskAccessTimedOut = false
+      return
+    }
+    if (this.fullDiskAccessTimedOut) throw new ReAuthError(FULL_DISK_ACCESS_REQUIRED)
+    this.fullDiskAccessWait ??= this.pollFullDiskAccess().finally(() => {
+      this.fullDiskAccessWait = undefined
+    })
+    return this.fullDiskAccessWait
   }
 
   getCurrentUser = async (): Promise<CurrentUser> => {
     // Desktop calls this while restoring saved accounts, before loading threads.
-    const status = REQUIRES_FULL_DISK_ACCESS ? imessage.MacPermissions.getAuthStatus('full-disk-access') : 'authorized'
-    if (status !== 'authorized') {
-      texts.log(`imsg: Full Disk Access is ${status} in getCurrentUser, waiting up to ${FULL_DISK_ACCESS_RESTORE_WAIT_SECONDS}s before asking to reconnect (system uptime ${Math.round(os.uptime())}s)`)
-      this.fullDiskAccessWait = this.waitForFullDiskAccess()
-      this.fullDiskAccessWait.catch(() => {})
-      return undefined as unknown as CurrentUser
+    if (REQUIRES_FULL_DISK_ACCESS && imessage.MacPermissions.getAuthStatus('full-disk-access') !== 'authorized') {
+      this.waitForFullDiskAccess().catch(() => {})
+      return this.lastCurrentUser as CurrentUser
     }
+    this.fullDiskAccessTimedOut = false
     const swiftAPI = this.swiftPlatformAPI!
-    return parseSwiftMessageAPIJSON<CurrentUser>(await swiftAPI.getCurrentUser())
+    this.lastCurrentUser = parseSwiftMessageAPIJSON<CurrentUser>(await swiftAPI.getCurrentUser())
+    return this.lastCurrentUser
   }
 
   login = async (): Promise<LoginResult> => {
@@ -170,12 +193,12 @@ export default class AppleiMessage implements PlatformAPI {
     texts.log('imessage enabledExperiments', imessage.enabledExperiments)
     texts.log('imessage useSecondaryMessagesInstance', imessage.useSecondaryMessagesInstance)
     if (texts.IS_DEV) texts.log(`imsg: session: ${JSON.stringify(session, undefined, 2)}`)
+    this.lastCurrentUser = session?.currentUser
     this.persistence = await makeJSONPersistence(path.join(userDataDirPath, 'platform-imessage.json'))
     this.swiftPlatformAPI ??= new imessage.PlatformAPI(this.accountID)
   }
 
-  // eslint-disable-next-line class-methods-use-this
-  serializeSession = () => ({})
+  serializeSession = () => (this.lastCurrentUser ? { currentUser: this.lastCurrentUser } : {})
 
   dispose = async () => {
     this.disposeController.abort()
@@ -243,12 +266,14 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   getThread = async (hashedThreadID: ThreadID) => {
+    await this.waitForFullDiskAccess()
     const swiftAPI = this.swiftPlatformAPI!
     const parsed = parseSwiftMessageAPIJSON<Thread | null>(await swiftAPI.getThread(hashedThreadID))
     return parsed ? this.applyPersistedThreadState(parsed) : undefined
   }
 
   createThread = async (userIDs: string[], title?: string, message?: string) => {
+    await this.waitForFullDiskAccess()
     const swiftAPI = this.swiftPlatformAPI!
     const result = parseSwiftMessageAPIJSON<Thread | boolean>(await swiftAPI.createThread(userIDs, title, message))
     return typeof result === 'object' ? this.applyPersistedThreadState(result) : result
@@ -274,7 +299,7 @@ export default class AppleiMessage implements PlatformAPI {
 
   getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg, excludeArchived?: boolean): Promise<PaginatedWithCursors<Thread>> => {
     texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
-    await this.fullDiskAccessWait
+    await this.waitForFullDiskAccess()
     if (texts.isLoggingEnabled) console.time('imsg getThreads')
     let page = await this.getThreadsPage(folderName, pagination)
     if (folderName === 'normal' && !pagination?.cursor) {
@@ -292,7 +317,7 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   getMessages = async (hashedThreadID: ThreadID, pagination?: PaginationArg): Promise<Paginated<Message>> => {
-    await this.fullDiskAccessWait
+    await this.waitForFullDiskAccess()
     const swiftAPI = this.swiftPlatformAPI!
     const response = parseSwiftMessageAPIJSON<Paginated<Message>>(await swiftAPI.getMessages(
       hashedThreadID,
@@ -302,6 +327,7 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   getMessage = async (hashedThreadID: ThreadID, messageID: MessageID) => {
+    await this.waitForFullDiskAccess()
     const swiftAPI = this.swiftPlatformAPI!
     const parsed = parseSwiftMessageAPIJSON<Message | null>(await swiftAPI.getMessage(
       hashedThreadID,
@@ -310,10 +336,13 @@ export default class AppleiMessage implements PlatformAPI {
     return parsed ? this.applyPersistedTranscription(hashedThreadID, parsed) : undefined
   }
 
-  getOriginalObject = async (objName: 'thread' | 'message', objectID: ThreadID | MessageID): Promise<string> =>
-    this.swiftPlatformAPI!.getOriginalObject(objName, objectID)
+  getOriginalObject = async (objName: 'thread' | 'message', objectID: ThreadID | MessageID): Promise<string> => {
+    await this.waitForFullDiskAccess()
+    return this.swiftPlatformAPI!.getOriginalObject(objName, objectID)
+  }
 
   searchMessages = async (typed: string, pagination?: PaginationArg, options?: SearchMessageOptions): Promise<PaginatedWithCursors<Message>> => {
+    await this.waitForFullDiskAccess()
     const swiftAPI = this.swiftPlatformAPI!
     const response = parseSwiftMessageAPIJSON<PaginatedWithCursors<Message>>(await swiftAPI.searchMessages(
       typed,
@@ -353,6 +382,7 @@ export default class AppleiMessage implements PlatformAPI {
     this.trackPendingWrite(hashedThreadID, this.sendMessageNow(hashedThreadID, content, options))
 
   private sendMessageNow = async (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> => {
+    await this.waitForFullDiskAccess()
     // if (IS_TAHOE_OR_UP && options.quotedMessageID) throw Error('replies are not supported on macOS Tahoe')
     try {
       this.sendingMessagesCount++
@@ -370,11 +400,13 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   editMessage = async (hashedThreadID: ThreadID, messageID: MessageID, content: MessageContent) => {
+    await this.waitForFullDiskAccess()
     await this.swiftPlatformAPI!.editMessage(hashedThreadID, messageID, content.text)
     return true
   }
 
   updateThread = async (hashedThreadID: ThreadID, updates: Partial<Thread>) => {
+    await this.waitForFullDiskAccess()
     if ('mutedUntil' in updates) {
       await this.swiftPlatformAPI!.updateThread(hashedThreadID, updates.mutedUntil === 'forever')
     }
@@ -388,38 +420,52 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   deleteThread = async (hashedThreadID: ThreadID) => {
+    await this.waitForFullDiskAccess()
     await this.swiftPlatformAPI!.deleteThread(hashedThreadID)
     this.persistence?.deleteThread(hashedThreadID)
   }
 
   sendActivityIndicator = async (type: ActivityType, hashedThreadID?: ThreadID) => {
-    if (this.sendingMessagesCount > 0) return
+    if (this.sendingMessagesCount > 0 || this.fullDiskAccessWait) return
+    await this.waitForFullDiskAccess()
     return this.swiftPlatformAPI!.sendActivityIndicator(type, hashedThreadID)
   }
 
   addReaction = async (hashedThreadID: ThreadID, messageID: MessageID, reactionKey: string) =>
-    this.trackPendingWrite(hashedThreadID, this.swiftPlatformAPI!.addReaction(hashedThreadID, messageID, reactionKey))
+    this.trackPendingWrite(hashedThreadID, this.waitForFullDiskAccess().then(() => this.swiftPlatformAPI!.addReaction(hashedThreadID, messageID, reactionKey)))
 
   removeReaction = async (hashedThreadID: ThreadID, messageID: MessageID, reactionKey: string) =>
-    this.trackPendingWrite(hashedThreadID, this.swiftPlatformAPI!.removeReaction(hashedThreadID, messageID, reactionKey))
+    this.trackPendingWrite(hashedThreadID, this.waitForFullDiskAccess().then(() => this.swiftPlatformAPI!.removeReaction(hashedThreadID, messageID, reactionKey)))
 
-  loadAttachment = async (messageID: MessageID) =>
-    this.swiftPlatformAPI!.loadAttachment(messageID)
+  loadAttachment = async (messageID: MessageID) => {
+    await this.waitForFullDiskAccess()
+    return this.swiftPlatformAPI!.loadAttachment(messageID)
+  }
 
   deleteMessage = async (hashedThreadID: ThreadID, messageID: MessageID) => {
+    await this.waitForFullDiskAccess()
     const swiftAPI = this.swiftPlatformAPI!
     await swiftAPI.deleteMessage(hashedThreadID, messageID)
     this.persistence?.deleteTranscription(hashedThreadID, messageID)
   }
 
-  markAsUnread = (hashedThreadID: ThreadID) => this.swiftPlatformAPI!.markAsUnread(hashedThreadID)
+  markAsUnread = async (hashedThreadID: ThreadID) => {
+    await this.waitForFullDiskAccess()
+    return this.swiftPlatformAPI!.markAsUnread(hashedThreadID)
+  }
 
-  sendReadReceipt = (hashedThreadID: ThreadID) =>
-    this.swiftPlatformAPI!.sendReadReceipt(hashedThreadID)
+  sendReadReceipt = async (hashedThreadID: ThreadID) => {
+    await this.waitForFullDiskAccess()
+    return this.swiftPlatformAPI!.sendReadReceipt(hashedThreadID)
+  }
 
-  notifyAnyway = (hashedThreadID: ThreadID) => this.swiftPlatformAPI!.notifyAnyway(hashedThreadID)
+  notifyAnyway = async (hashedThreadID: ThreadID) => {
+    await this.waitForFullDiskAccess()
+    return this.swiftPlatformAPI!.notifyAnyway(hashedThreadID)
+  }
 
   onThreadSelected = async (hashedThreadID: ThreadID | null) => {
+    await this.waitForFullDiskAccess()
     if (!this.onEvent) return
 
     const swiftAPI = this.swiftPlatformAPI!
@@ -466,6 +512,7 @@ export default class AppleiMessage implements PlatformAPI {
       return json === undefined ? 'null' : json
     }
 
+    await this.waitForFullDiskAccess()
     return this.swiftPlatformAPI!.getAsset(pathHex, methodName)
   }
 
