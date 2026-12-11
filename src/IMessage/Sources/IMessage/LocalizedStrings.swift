@@ -6,12 +6,14 @@ public enum LocalizedStrings {
     private static let notificationCenterApp = Bundle(path: "/System/Library/CoreServices/NotificationCenter.app")!
     private static let imSharedUtilitiesFramework = Bundle(path: "/System/iOSSupport/System/Library/PrivateFrameworks/IMSharedUtilities.framework")!
 
-    private static let privacySettings = Bundle(path: "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex")
+    /// Titles of the services in System Settings > Privacy & Security, from SecurityPrivacyExtension's Localizable table.
+    private static let privacySettingsStrings = Bundle(path: "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex")
+        .map { strings(in: $0, table: "Localizable", languages: systemSettingsLanguages) }
 
-    /// Title of a service in System Settings > Privacy & Security (keys from SecurityPrivacyExtension's Localizable table).
     private static func privacySettingsString(_ key: String, fallback: String) -> String {
-        guard let privacySettings else { return fallback }
-        return strings(in: privacySettings, table: "Localizable", languages: systemSettingsLanguages, value: fallback)(key)
+        // A missing key resolves to itself.
+        guard let string = privacySettingsStrings?(key), string != key else { return fallback }
+        return string
     }
 
     public static let accessibilityPermissionLabel = privacySettingsString("ACCESSIBILITY", fallback: "Accessibility")

@@ -39,23 +39,6 @@ const proxiedAuthStatusFns = {
   automation: 'getAutomationAuthStatus',
 } satisfies Record<NativeMacPermissionAuthType, keyof PAPI['proxiedAuthFns']>
 
-const proxiedPermissionLabelFns = {
-  accessibility: 'getAccessibilityPermissionLabel',
-  contacts: 'getContactsPermissionLabel',
-  'full-disk-access': 'getFullDiskAccessPermissionLabel',
-  automation: 'getAutomationPermissionLabel',
-} satisfies Record<NativeMacPermissionAuthType, keyof PAPI['proxiedAuthFns']>
-
-/** Titles as System Settings > Privacy & Security shows them, in its language. */
-const usePermissionLabels = (callProxiedFn: CallProxiedFn) => {
-  const getLabels = useCallback(async () => {
-    const entries = await Promise.all(Object.entries(proxiedPermissionLabelFns).map(async ([type, fn]) =>
-      [type, await callProxiedFn<string>(fn)] as const))
-    return Object.fromEntries(entries) as Partial<Record<NativeMacPermissionAuthType, string>>
-  }, [callProxiedFn])
-  return useAsync(getLabels).value
-}
-
 const useMacPermission = (callProxiedFn: CallProxiedFn, authType: NativeMacPermissionAuthType | 'messages-data') => {
   const isAuthorized = useCallback(
     () => (authType === 'messages-data'
@@ -188,7 +171,10 @@ const ChecklistPage: React.FC<Props> = props => {
   // NOTE(skip): this prop is defined as optional in platform-sdk
   const [loggingIn, setLoggingIn] = useState(false)
   const askedContacts = useRef(false)
-  const permissionLabels = usePermissionLabels(callProxiedFn)
+  const { value: permissionLabels } = useAsync(useCallback(
+    () => callProxiedFn<Partial<Record<NativeMacPermissionAuthType, string>>>('getPermissionLabels'),
+    [callProxiedFn],
+  ))
   const { authorized: contactsAuthorized } = useMacPermission(callProxiedFn, 'contacts')
   const { authorized: axAuthorized } = useMacPermission(callProxiedFn, 'accessibility')
   const { authorized: dataAuthorized, refreshAuthorization: refreshDataAuthorization } = useMacPermission(callProxiedFn, REQUIRES_FULL_DISK_ACCESS ? 'full-disk-access' : 'messages-data')
