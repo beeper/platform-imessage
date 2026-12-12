@@ -158,9 +158,12 @@ extension EventWatcher {
                 if !mappedMessages.isEmpty {
                     events.append(.upsertMessages(threadID: hashedThreadID, messages: mappedMessages))
                 }
-            case let .normal(threadID, _, change):
+            case let .normal(threadID, row, change):
                 let hashedThreadID = Hasher.thread.tokenizeRemembering(pii: threadID)
                 if change.isNew {
+                    if let participant = addedParticipant(row) {
+                        events.append(.upsertParticipants(threadID: hashedThreadID, participants: [participant]))
+                    }
                     if !mappedMessages.isEmpty {
                         events.append(.upsertMessages(threadID: hashedThreadID, messages: mappedMessages))
                     }
@@ -347,6 +350,16 @@ extension EventWatcher {
                 return patch
             }
         }
+    }
+
+    private static func addedParticipant(_ messageRow: MappedMessageRow) -> PlatformSDK.Participant? {
+        guard messageRow.itemType == 1, messageRow.groupActionType == 0 else {
+            return nil
+        }
+        return ThreadMapper.mapParticipant(
+            MappedHandleRow(chatID: messageRow.chatRowID, participantID: messageRow.otherID, uncanonicalizedID: nil),
+            chatDisplayName: nil
+        )
     }
 
     private static func reaction(for messageRow: MappedMessageRow) -> AssociatedReaction? {
