@@ -926,11 +926,13 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             throw ReactionSearchError(emoji: emoji, underlying: error)
                         }
                         try await openCustomEmojiReactionPicker(messageCell: $0)
+                        let pickerOpenedAt = Date()
                         let searchField: Accessibility.Element
                         do {
                             searchField = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
                                 try await elements.characterPickerSearchField
                             }
+                            log.notice("Emoji picker appeared after \(Int(pickerOpenedAt.timeIntervalSinceNow * -1000))ms")
                         } catch {
                             log.error("Emoji picker not found: \(elements.describeCharacterPickerFailure())")
                             if let lateSearchField = try? await elements.characterPickerSearchField {
