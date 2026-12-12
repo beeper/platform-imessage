@@ -88,9 +88,10 @@ extension Mapper {
             message.behavior = .silent
             let removed = messageRow.groupActionType == 1
             let otherID = messageRow.otherID ?? ""
+            let otherParticipantID = Hasher.participant.tokenizeRemembering(pii: otherID)
             message.text = removed
-                ? "{{sender}} removed {{\(otherID)}} from the conversation"
-                : "{{sender}} added {{\(otherID)}} to the conversation"
+                ? "{{sender}} removed {{\(otherParticipantID)}} from the conversation"
+                : "{{sender}} added {{\(otherParticipantID)}} to the conversation"
             message.action = removed
                 ? .threadParticipantsRemoved(participantIDs: [otherID], actorParticipantID: message.senderID, participants: nil)
                 : .threadParticipantsAdded(participantIDs: [otherID], actorParticipantID: message.senderID, participants: nil)

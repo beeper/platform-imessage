@@ -37,6 +37,7 @@ public enum ServerEvent {
     /// A server event with type `state_sync` that is used to `delete`
     /// one or more threads.
     case deleteThreads(ids: [PlatformSDK.ThreadID])
+    case upsertParticipants(threadID: PlatformSDK.ThreadID, participants: [PlatformSDK.Participant])
     /// A server event with type `state_sync` that is used to `upsert`
     /// messages in a thread.
     case upsertMessages(threadID: PlatformSDK.ThreadID, messages: [PlatformSDK.Message])
@@ -106,6 +107,14 @@ extension ServerEvent {
                 "objectName": "thread",
                 "mutationType": "delete",
                 "entries": ids,
+            ]
+        case let .upsertParticipants(threadID, participants):
+            return [
+                "type": PlatformSDK.ServerEventType.stateSync.rawValue,
+                "objectIDs": ["threadID": threadID],
+                "objectName": "participant",
+                "mutationType": "upsert",
+                "entries": participants.map(\.jsonObject),
             ]
         case let .upsertMessages(threadID, messages):
             return messageStateSyncJSON(

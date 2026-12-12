@@ -108,8 +108,27 @@ extension PlatformAPI {
             message,
             senderID: Hasher.participant.tokenizeRemembering(pii: message.senderID),
             reactions: message.reactions?.map(hashReaction),
+            action: message.action.map(hashAction),
             threadID: message.threadID.map { Hasher.thread.tokenizeRemembering(pii: $0) }
         )
+    }
+
+    nonisolated static func hashAction(_ action: PlatformSDK.MessageAction) -> PlatformSDK.MessageAction {
+        let hash = { Hasher.participant.tokenizeRemembering(pii: $0) }
+        switch action {
+        case let .threadTitleUpdated(title, actorParticipantID):
+            return .threadTitleUpdated(title: title, actorParticipantID: hash(actorParticipantID))
+        case let .threadParticipantsAdded(participantIDs, actorParticipantID, participants):
+            return .threadParticipantsAdded(participantIDs: participantIDs.map(hash), actorParticipantID: hash(actorParticipantID), participants: participants)
+        case let .threadParticipantsRemoved(participantIDs, actorParticipantID, participants):
+            return .threadParticipantsRemoved(participantIDs: participantIDs.map(hash), actorParticipantID: hash(actorParticipantID), participants: participants)
+        case let .groupThreadCreated(title, actorParticipantID):
+            return .groupThreadCreated(title: title, actorParticipantID: hash(actorParticipantID))
+        case let .threadImgChanged(actorParticipantID):
+            return .threadImgChanged(actorParticipantID: hash(actorParticipantID))
+        case .messageRequestAccepted, .messageReactionCreated, .messageReactionDeleted:
+            return action
+        }
     }
 
     nonisolated static func hashReaction(_ reaction: PlatformSDK.MessageReaction) -> PlatformSDK.MessageReaction {
@@ -127,6 +146,7 @@ extension PlatformAPI {
         _ message: PlatformSDK.Message,
         senderID: PlatformSDK.UserID? = nil,
         reactions: [PlatformSDK.MessageReaction]? = nil,
+        action: PlatformSDK.MessageAction? = nil,
         threadID: PlatformSDK.ThreadID? = nil
     ) -> PlatformSDK.Message {
         PlatformSDK.Message(
@@ -159,7 +179,7 @@ extension PlatformAPI {
             linkedMessageThreadID: message.linkedMessageThreadID,
             linkedMessageID: message.linkedMessageID,
             linkedMessage: message.linkedMessage,
-            action: message.action,
+            action: action ?? message.action,
             buttons: message.buttons,
             behavior: message.behavior,
             accountID: message.accountID,
