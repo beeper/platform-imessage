@@ -933,9 +933,8 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             }
                         } catch {
                             log.error("Emoji picker not found: \(elements.describeCharacterPickerFailure())")
-                            if let lateSearchField = try? await retry(withTimeout: 1.0, interval: 0.05, { () async throws in
-                                try await elements.characterPickerSearchField
-                            }) {
+                            if let lateSearchField = try? await elements.characterPickerSearchField {
+                                log.notice("Emoji picker opened late, closing it before retrying")
                                 try? lateSearchField.value(assign: "")
                                 try? keyPresser.escape()
                             }
