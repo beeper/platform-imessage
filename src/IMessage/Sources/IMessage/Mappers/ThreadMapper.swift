@@ -73,7 +73,7 @@ enum ThreadMapper {
         return (latestMessageService ?? serviceName).map(Chat.ServiceName.init(rawValue:))?.isSMS == true
     }
 
-    private static func mapParticipant(_ row: MappedHandleRow, chatDisplayName: String?) -> PlatformSDK.Participant? {
+    static func mapParticipant(_ row: MappedHandleRow, chatDisplayName: String?) -> PlatformSDK.Participant? {
         guard let id = row.participantID, !id.isEmpty else {
             return nil
         }
