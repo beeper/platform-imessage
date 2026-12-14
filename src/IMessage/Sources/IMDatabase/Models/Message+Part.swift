@@ -7,6 +7,7 @@ public extension Message {
         public let replacedWithObject: Bool
         /** the GUID of the message this part is from. */
         public let parentMessageGUID: GUID<Message>
+        public let parentBalloonBundleID: String?
         public let rangeWithinParentAttributedBody: NSRange
         /** a substring of the parent message's `attributedBody` that forms this part's textual content. directly corresponds to `rangeWithinParentAttributedBody`. */
         public let attributedSubstring: NSAttributedString
@@ -18,6 +19,7 @@ public extension Message {
             let objectReplacementCharacter: Character = "\u{fffc}"
             self.replacedWithObject = partText.string == "\(objectReplacementCharacter)"
             self.parentMessageGUID = parent.guid
+            self.parentBalloonBundleID = parent.balloonBundleID
             self.rangeWithinParentAttributedBody = range
             self.attributedSubstring = partText
         }

@@ -16,12 +16,13 @@ func resolveMessageCellResolution(
     partIndex: Int?,
     partCount: Int,
     targetPartExists: Bool,
+    targetPartIsSelectable: Bool = true,
     overlay: Bool
 ) -> MessageCellResolution {
     if partIndex != nil, !targetPartExists {
         return .partNotFound
     }
-    if overlay || partCount == 0 || partIndex != nil {
+    if overlay || partCount == 0 || (partIndex != nil && targetPartIsSelectable) {
         return .direct(partIndex: partIndex)
     }
     return targetPartExists ? .closestSelectable : .partNotFound
@@ -32,7 +33,8 @@ extension MessagesController {
         threadID _: String,
         messageGUID: String,
         partIndex: Int?,
-        allowOverlay: Bool = true
+        allowOverlay: Bool = true,
+        allowOverlayForReply: Bool = false
     ) throws -> MessageCell {
         let guid = GUID<Message>(stringLiteral: messageGUID)
 
@@ -42,7 +44,7 @@ extension MessagesController {
 
         let cellID: String? = isSonomaOrUp ? nil : message.balloonBundleID
         let isReply: Bool = message.threadOriginatorGUID != nil
-        let overlay: Bool = allowOverlay && isMontereyOrUp && !isReply
+        let overlay: Bool = allowOverlay && isMontereyOrUp && (!isReply || allowOverlayForReply)
         let targetPartIndex = partIndex ?? 0
         let parts = message.parts
         let targetPart = parts.first { $0.index.rawValue == targetPartIndex }
@@ -51,6 +53,7 @@ extension MessagesController {
             partIndex: partIndex,
             partCount: parts.count,
             targetPartExists: targetPart != nil,
+            targetPartIsSelectable: targetPart?.isSelectable ?? false,
             overlay: overlay
         ) {
         case .partNotFound:
@@ -59,7 +62,7 @@ extension MessagesController {
         case let .direct(directPartIndex):
             return MessageCell(
                 messageGUID: messageGUID,
-                partIndex: directPartIndex,
+                partIndex: overlay && isReply ? nil : directPartIndex,
                 axOffset: 0,
                 cellID: cellID,
                 cellRole: nil,
@@ -73,9 +76,10 @@ extension MessagesController {
             guard let closest = try db.findClosestSelectablePart(from: targetPart, parentMessage: message, in: chatGUID) else {
                 throw ErrorMessage("Could not resolve selectable message cell")
             }
+            let closestPartIndex = closest.closestSelectable.index.rawValue
             return MessageCell(
                 messageGUID: closest.closestSelectable.parentMessageGUID.description,
-                partIndex: nil,
+                partIndex: closestPartIndex > 0 ? closestPartIndex : nil,
                 axOffset: closest.offsetFromTarget,
                 cellID: cellID,
                 cellRole: nil,
