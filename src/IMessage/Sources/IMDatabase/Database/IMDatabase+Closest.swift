@@ -190,22 +190,8 @@ private extension Collection<Message> {
     }
 }
 
-public extension Message.Part {
+extension Message.Part {
     var isSelectable: Bool {
-        if let balloonBundleID = parentBalloonBundleID?.nonEmpty {
-            #if DEBUG
-            log.debug("\(parentMessageGUID)/\(index): is a balloon plugin (\(balloonBundleID))")
-            #endif
-            return false
-        }
-
-        guard !replacedWithObject else {
-            #if DEBUG
-            log.debug("\(parentMessageGUID)/\(index): is an embedded object")
-            #endif
-            return false
-        }
-
         let body = attributedSubstring.string
         let hasText = body.nonEmpty != nil
         guard hasText else {
