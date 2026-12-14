@@ -32,7 +32,8 @@ extension MessagesController {
         threadID _: String,
         messageGUID: String,
         partIndex: Int?,
-        allowOverlay: Bool = true
+        allowOverlay: Bool = true,
+        allowOverlayForReply: Bool = false
     ) throws -> MessageCell {
         let guid = GUID<Message>(stringLiteral: messageGUID)
 
@@ -42,7 +43,7 @@ extension MessagesController {
 
         let cellID: String? = isSonomaOrUp ? nil : message.balloonBundleID
         let isReply: Bool = message.threadOriginatorGUID != nil
-        let overlay: Bool = allowOverlay && isMontereyOrUp && !isReply
+        let overlay: Bool = allowOverlay && isMontereyOrUp && (!isReply || allowOverlayForReply)
         let targetPartIndex = partIndex ?? 0
         let parts = message.parts
         let targetPart = parts.first { $0.index.rawValue == targetPartIndex }
@@ -59,7 +60,7 @@ extension MessagesController {
         case let .direct(directPartIndex):
             return MessageCell(
                 messageGUID: messageGUID,
-                partIndex: directPartIndex,
+                partIndex: overlay && isReply ? nil : directPartIndex,
                 axOffset: 0,
                 cellID: cellID,
                 cellRole: nil,

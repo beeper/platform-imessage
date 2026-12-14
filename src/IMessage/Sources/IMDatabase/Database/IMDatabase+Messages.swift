@@ -1,5 +1,6 @@
 import Collections
 import Foundation
+import IMessageCore
 import SQLite
 
 public enum DateOrdering {
@@ -113,7 +114,7 @@ private extension Message {
             id: row[1].expect(Int.self),
             guid: GUID<Message>(row[2].expect(String.self)),
             balloonBundleID: try row[3].optional(String.self),
-            threadOriginatorGUID: try row[4].optional(String.self).map(GUID<Message>.init(stringLiteral:)),
+            threadOriginatorGUID: try row[4].optional(String.self)?.nonEmpty.map(GUID<Message>.init(stringLiteral:)),
             text: row[5].optional(String.self).map {
                 Sensitive(.messageText, hiding: $0)
             },
