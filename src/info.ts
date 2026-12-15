@@ -70,7 +70,6 @@ const info: PlatformInfo = {
     requiresContactsAccess: true,
     canQuoteOriginalMessageOnly: true,
     knownIssues: [
-      'The Messages app needs to stay open in the background.',
       'The Messages app might briefly appear onscreen as you interact with iMessage chats.',
       ...[(() => {
         if (IS_MONTEREY_OR_UP) return "Reacting to some types of messages isn't supported."
