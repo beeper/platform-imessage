@@ -712,6 +712,15 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
     }
 
+    private func closeTapbackPicker() async {
+        let pickerOpen = (try? await elements.iOSContentGroupFirstChild.children().contains {
+            (try? $0.identifier()) == "TapbackPickerCollectionView"
+        }) ?? false
+        if pickerOpen {
+            try? keyPresser.escape()
+        }
+    }
+
     private func openCustomEmojiReactionPicker(messageCell: Accessibility.Element) async throws {
         if let action = try customMessageAction(messageCell: messageCell, named: LocalizedStrings.addEmojiTapback) {
             try action()
@@ -967,37 +976,42 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                 }
 
                 try await openReactionPicker(messageCell: $0)
+                do {
+                    let btn = try await { () async throws -> Accessibility.Element in
+                        if isSequoiaOrUp {
+                            return try await elements.tapbackPickerCollectionView.children()
+                                .first {
+                                    // standard: "ha", "thumbsUp", etc. custom: emoji string
+                                    let identifier = try? $0.identifier()
+                                    return identifier == reaction.idOrEmoji
+                                }
+                                .orThrow(ErrorMessage("Could not find \(on ? "react" : "unreact") button"))
+                        }
 
-                let btn = try await { () async throws -> Accessibility.Element in
-                    if isSequoiaOrUp {
-                        return try await elements.tapbackPickerCollectionView.children()
-                            .first {
-                                // standard: "ha", "thumbsUp", etc. custom: emoji string
-                                let identifier = try? $0.identifier()
-                                return identifier == reaction.idOrEmoji
+                        let idx = reaction.index!
+                        let buttons = try await elements.reactButtons
+                        guard buttons.count > idx else {
+                            throw ErrorMessage("reactButtons count=\(buttons.count)")
+                        }
+
+                        return buttons[idx]
+                    }()
+
+                    try await retry(withTimeout: 1.2, interval: 0.1) { () async throws in
+                        let isSelected = try btn.isSelected()
+                        if isSelected != on {
+                            try btn.press()
+                            log.debug("Reaction: \(Result { try btn.localizedDescription() }) \(Result { try btn.isSelected() })")
+                            guard try btn.isSelected() == on else {
+                                throw ErrorMessage("Could not react")
                             }
-                            .orThrow(ErrorMessage("Could not find \(on ? "react" : "unreact") button"))
-                    }
-
-                    let idx = reaction.index!
-                    let buttons = try await elements.reactButtons
-                    guard buttons.count > idx else {
-                        throw ErrorMessage("reactButtons count=\(buttons.count)")
-                    }
-
-                    return buttons[idx]
-                }()
-
-                try await retry(withTimeout: 1.2, interval: 0.1) { () async throws in
-                    let isSelected = try btn.isSelected()
-                    if isSelected != on {
-                        try btn.press()
-                        log.debug("Reaction: \(Result { try btn.localizedDescription() }) \(Result { try btn.isSelected() })")
-                        guard try btn.isSelected() == on else {
-                            throw ErrorMessage("Could not react")
                         }
                     }
+                } catch {
+                    await closeTapbackPicker()
+                    throw error
                 }
+                await closeTapbackPicker()
             }
         }
     }
