@@ -58,6 +58,12 @@ struct MessageCell: Codable {
     let cellID: String?
     let cellRole: String?
     let overlay: Bool
+    var content: MessageCellContent? = nil
+}
+
+struct MessageCellContent: Codable {
+    let text: String
+    let isFromMe: Bool
 }
 
 // used for outgoing communicate from observed AX events to `RunLoopConveyor`
@@ -858,7 +864,14 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             do {
                 found = try await retry(withTimeout: 1, interval: 0.2) { () async throws -> (cell: Accessibility.Element, transcript: Accessibility.Element)? in
                     noMessageCell = false
-                    let (cell, transcript) = try await currentMessageCell()
+                    let (selected, transcript) = try await currentMessageCell()
+                    var cell = selected
+                    if let content = messageCell.content, !(selected.map { MessagesAppElements.isMessageCell($0, showing: content) } ?? false) {
+                        guard selected != cellBeforeOpening || Date() >= acceptsCellBeforeOpeningAt else {
+                            throw ErrorMessage("message cell is still the one from before opening the message")
+                        }
+                        cell = try MessagesAppElements.messageCell(showing: content, in: transcript)
+                    }
                     guard let cell else {
                         noMessageCell = true
                         throw ErrorMessage("message cell nil")
