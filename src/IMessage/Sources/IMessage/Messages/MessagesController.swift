@@ -288,15 +288,18 @@ final class MessagesController {
 
     private static let messagesAppName = FileManager.default.displayName(atPath: "/System/Applications/Messages.app")
         .replacingOccurrences(of: ".app", with: "")
+        .collapsingWhitespace
 
     private struct ConversationSelection: Equatable {
+        private static let conversationStates = Set(LocalizedStrings.conversationStates.map(\.collapsingWhitespace))
+
         var rowLabel: String?
         var windowTitle: String?
         var isComposing = false
 
         var rowName: String? {
             guard var parts = rowLabel?.components(separatedBy: ", ") else { return nil }
-            while parts.count > 1, LocalizedStrings.conversationStates.contains(parts[parts.count - 1]) {
+            while parts.count > 1, Self.conversationStates.contains(parts[parts.count - 1]) {
                 parts.removeLast()
             }
             return parts.joined(separator: ", ")
@@ -304,12 +307,12 @@ final class MessagesController {
     }
 
     private func currentSelection() async -> ConversationSelection {
-        let windowTitle = (try? await elements.mainWindow.title())?.collapsingSpaceRuns
+        let windowTitle = (try? await elements.mainWindow.title())?.collapsingWhitespace
         guard let row = await elements.selectedThreadCell else {
             return ConversationSelection(windowTitle: windowTitle)
         }
         let rowLabel = ((try? row.attribute(Accessibility.Names.AttributeName<[String]>("AXUserInputLabels"))().first)
-            ?? (try? row.localizedDescription()))?.collapsingSpaceRuns
+            ?? (try? row.localizedDescription()))?.collapsingWhitespace
         let isComposing = row.isInViewport && (try? threadCellAction(threadCell: row, action: .delete)) == nil
         return ConversationSelection(rowLabel: rowLabel, windowTitle: windowTitle, isComposing: isComposing)
     }
@@ -335,17 +338,23 @@ final class MessagesController {
     }
 
     private func messagesRecordsSelection(of threadID: String) -> Bool {
-        guard let selected = Defaults.lastSelectedItemIdentifier() else { return false }
-        if selected.hasSuffix("-\(threadID)") { return true }
-        guard let (_, type, id) = splitThreadID(threadID) else { return false }
-        return selected.hasSuffix("-any;\(type);\(id)")
+        guard let selected = Defaults.lastSelectedItemIdentifier(),
+              let semicolon = selected.firstIndex(of: ";"),
+              let dash = selected[..<semicolon].lastIndex(of: "-")
+        else { return false }
+        let selectedGUID = String(selected[selected.index(after: dash)...])
+        if selectedGUID == threadID { return true }
+        guard let (service, type, id) = splitThreadID(threadID),
+              let (selectedService, selectedType, selectedID) = splitThreadID(selectedGUID)
+        else { return false }
+        return selectedType == type && selectedID == id && (selectedService == "any" || service == "any")
     }
 
     private func messagesSelected(_ threadID: String, labels: Set<String>?, recordedBeforeOpening: Bool) async -> Bool {
         guard messagesRecordsSelection(of: threadID) else { return false }
         guard recordedBeforeOpening else { return true }
         let now = await currentSelection()
-        guard let labels else { return now.rowLabel == nil || now.rowLabel == now.windowTitle }
+        guard let labels else { return now.rowLabel == nil || now.rowLabel == now.windowTitle || now.rowName == now.windowTitle }
         let namesMatch = [now.windowTitle, now.rowLabel, now.rowName].contains { name in
             name.map { selection(ConversationSelection(rowLabel: $0, windowTitle: $0), matches: labels) } == true
         }
@@ -400,12 +409,13 @@ final class MessagesController {
             try await openDeepLink(deepLink)
             return
         }
-        let threadLabels = (try? predictWindowTitles(forChatGUID: threadID)).map { Set($0.map(\.collapsingSpaceRuns)) }
+        let threadLabels = (try? predictWindowTitles(forChatGUID: threadID)).map { Set($0.map(\.collapsingWhitespace)) }
         let before = await currentSelection()
         let recordedBeforeOpening = messagesRecordsSelection(of: threadID)
         var openedAt = Date()
         try await openDeepLink(deepLink)
-        if threadLabels == nil, recordedBeforeOpening, before.rowLabel == nil || before.rowLabel == before.windowTitle {
+        if threadLabels == nil, recordedBeforeOpening,
+           before.rowLabel == nil || before.rowLabel == before.windowTitle || before.rowName == before.windowTitle {
             return try await assertSelectedThread(threadID: threadID, since: openedAt)
         }
         if await waitForSelection(of: threadLabels, awayFrom: before) {
@@ -1897,7 +1907,7 @@ extension MessagesController {
 }
 
 private extension String {
-    var collapsingSpaceRuns: String {
-        replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
+    var collapsingWhitespace: String {
+        split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }
