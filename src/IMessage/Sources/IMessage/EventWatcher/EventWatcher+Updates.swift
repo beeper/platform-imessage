@@ -6,10 +6,11 @@ import Logging
 import PlatformSDK
 
 private let log = Logger(imessageLabel: "event-watcher.updates")
-// Deferred chat-join resolution is non-blocking (it costs only a cheap batched
-// join per quiet-DB wake), so we can afford a generous budget before giving up
-// on a new message whose chat_message_join row never becomes visible.
-private let pendingChatJoinTimeout: TimeInterval = 10
+// The cursor already advanced past these messages. After the initial polling
+// window, give delayed joins a chance on later ticks without keeping a timer.
+private let pendingChatJoinPollWindow: TimeInterval = 10
+private let pendingChatJoinTimeout: TimeInterval = 24 * 60 * 60
+private let maxDelayedChatJoins = 512
 private let pendingMessageHydrationTimeout: TimeInterval = 2 * 60
 let pendingSendStatusTimeout: TimeInterval = 24 * 60 * 60
 private let maxPendingSendStatusCandidates = 500
@@ -249,9 +250,10 @@ extension EventWatcher {
         pendingWakeTask?.cancel()
 
         let interval: TimeInterval?
-        if !pendingUnresolvedNewMessageRowIDs.isEmpty {
+        let cutoff = Date().addingTimeInterval(-pendingChatJoinPollWindow)
+        if pendingUnresolvedNewMessageRowIDs.values.contains(where: { $0 > cutoff }) {
             interval = pendingNewMessageWakeInterval
-        } else if !pendingMessageHydrationCandidates.isEmpty {
+        } else if !pendingMessageHydrationCandidates.isEmpty || !newMessageRowIDsAwaitingSendCommit.isEmpty {
             interval = pendingMessageHydrationWakeInterval
         } else {
             interval = nil
@@ -398,15 +400,8 @@ extension EventWatcher {
         var resolvedChanges: [UpdatedMessageChange] = []
         var timedOutRowIDs: [Int] = []
 
-        // Resolve all pending row IDs in a single batched join instead of one
-        // `threadIDForMessage` query per row. `mappedMessageRows` performs the
-        // same LEFT JOIN; rows still missing a chat join have a nil threadID and
-        // stay pending until they resolve or time out.
-        let messageRows = try db.mappedMessageRows(rowIDs: Array(pendingUnresolvedNewMessageRowIDs.keys))
-        let threadIDByRowID = Dictionary(
-            messageRows.compactMap { row in row.threadID.map { (row.rowID, $0) } },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let threadIDByRowID = try db.threadIDs(forMessageRowIDs: Array(pendingUnresolvedNewMessageRowIDs.keys))
+        var delayedRowIDs: [Int] = []
 
         for (rowID, firstSeen) in pendingUnresolvedNewMessageRowIDs {
             if let chatGUID = threadIDByRowID[rowID] {
@@ -427,7 +422,15 @@ extension EventWatcher {
             if now.timeIntervalSince(firstSeen) >= pendingChatJoinTimeout {
                 log.error("couldn't join message \(rowID) to chat after deferred ticks, dropping")
                 timedOutRowIDs.append(rowID)
+            } else if now.timeIntervalSince(firstSeen) >= pendingChatJoinPollWindow {
+                delayedRowIDs.append(rowID)
             }
+        }
+
+        // Keep the most recently observed delayed joins. Never evict fresh
+        // messages or a resolved row whose callback hasn't committed yet.
+        for rowID in delayedRowIDs.dropLast(maxDelayedChatJoins) {
+            pendingUnresolvedNewMessageRowIDs.removeValue(forKey: rowID)
         }
 
         // Timed-out rows produce no event, so drop them now regardless of send.
