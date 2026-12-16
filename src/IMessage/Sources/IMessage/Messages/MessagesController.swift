@@ -304,12 +304,12 @@ final class MessagesController {
     }
 
     private func currentSelection() async -> ConversationSelection {
-        let windowTitle = try? await elements.mainWindow.title()
+        let windowTitle = (try? await elements.mainWindow.title())?.collapsingSpaceRuns
         guard let row = await elements.selectedThreadCell else {
             return ConversationSelection(windowTitle: windowTitle)
         }
-        let rowLabel = (try? row.attribute(Accessibility.Names.AttributeName<[String]>("AXUserInputLabels"))().first)
-            ?? (try? row.localizedDescription())
+        let rowLabel = ((try? row.attribute(Accessibility.Names.AttributeName<[String]>("AXUserInputLabels"))().first)
+            ?? (try? row.localizedDescription()))?.collapsingSpaceRuns
         let isComposing = row.isInViewport && (try? threadCellAction(threadCell: row, action: .delete)) == nil
         return ConversationSelection(rowLabel: rowLabel, windowTitle: windowTitle, isComposing: isComposing)
     }
@@ -335,7 +335,10 @@ final class MessagesController {
     }
 
     private func messagesRecordsSelection(of threadID: String) -> Bool {
-        Defaults.lastSelectedItemIdentifier()?.hasSuffix("-\(threadID)") == true
+        guard let selected = Defaults.lastSelectedItemIdentifier() else { return false }
+        if selected.hasSuffix("-\(threadID)") { return true }
+        guard let (_, type, id) = splitThreadID(threadID) else { return false }
+        return selected.hasSuffix("-any;\(type);\(id)")
     }
 
     private func messagesSelected(_ threadID: String, labels: Set<String>?, recordedBeforeOpening: Bool) async -> Bool {
@@ -397,7 +400,7 @@ final class MessagesController {
             try await openDeepLink(deepLink)
             return
         }
-        let threadLabels = try? predictWindowTitles(forChatGUID: threadID)
+        let threadLabels = (try? predictWindowTitles(forChatGUID: threadID)).map { Set($0.map(\.collapsingSpaceRuns)) }
         let before = await currentSelection()
         let recordedBeforeOpening = messagesRecordsSelection(of: threadID)
         var openedAt = Date()
@@ -1890,5 +1893,11 @@ extension MessagesController {
         deinit {
             ncToken.map { NotificationCenter.default.removeObserver($0) }
         }
+    }
+}
+
+private extension String {
+    var collapsingSpaceRuns: String {
+        replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
     }
 }
