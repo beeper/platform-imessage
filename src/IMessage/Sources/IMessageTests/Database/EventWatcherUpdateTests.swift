@@ -123,6 +123,51 @@ import Testing
     #expect(entry["id"] as? String == messageGUID)
 }
 
+@Test func delayedChatJoinResolvesWithoutPollingAndSurvivesFailedCallback() async throws {
+    let fixture = try ChatDatabaseFixture()
+    defer { fixture.cleanup() }
+    try fixture.insertMessage(rowID: 1, text: "fixture")
+    let watcher = try fixtureEventWatcher(fixture: fixture, lastRowID: 0)
+    #expect(try await collectAndCommit(watcher).isEmpty)
+    #expect(watcher.pendingWakeTask != nil)
+
+    watcher.pendingUnresolvedNewMessageRowIDs[1] = Date().addingTimeInterval(-70)
+    #expect(try await collectAndCommit(watcher).isEmpty)
+    #expect(watcher.pendingWakeTask == nil)
+    try #require(watcher.pendingUnresolvedNewMessageRowIDs[1] != nil)
+
+    try fixture.insertChatJoin(messageRowID: 1)
+    let interrupted = try await watcher.collectMessageUpdateEvents()
+    #expect(interrupted.count == 1)
+    #expect(watcher.pendingWakeTask != nil)
+    let events = try await collectAndCommit(watcher)
+    let entry = try firstMessageEntry(in: firstMessageEventObject(in: events))
+    #expect(entry["id"] as? String == "message-1")
+    #expect(watcher.pendingUnresolvedNewMessageRowIDs.isEmpty)
+    #expect(watcher.pendingWakeTask == nil)
+    #expect(try await collectAndCommit(watcher).isEmpty)
+}
+
+@Test func delayedChatJoinRetentionIsBoundedWithoutEvictingFreshOrResolvedRows() async throws {
+    let fixture = try ChatDatabaseFixture()
+    defer { fixture.cleanup() }
+    try fixture.insertMessage(rowID: 1, text: "resolved")
+    try fixture.insertChatJoin(messageRowID: 1)
+    let watcher = try fixtureEventWatcher(fixture: fixture, lastRowID: 515)
+    let old = Date().addingTimeInterval(-70)
+    for rowID in 1...514 {
+        watcher.pendingUnresolvedNewMessageRowIDs[rowID] = old
+    }
+    watcher.pendingUnresolvedNewMessageRowIDs[515] = Date()
+    let events = try await watcher.collectMessageUpdateEvents()
+    #expect(events.count == 1)
+    #expect(watcher.pendingUnresolvedNewMessageRowIDs[1] != nil)
+    #expect(watcher.pendingUnresolvedNewMessageRowIDs[2] == nil)
+    #expect(watcher.pendingUnresolvedNewMessageRowIDs[515] != nil)
+    watcher.commitPendingSends()
+    #expect(watcher.pendingUnresolvedNewMessageRowIDs.count == 513)
+}
+
 @Test func missingChatJoinDropsNewMessageAfterTimeout() async throws {
     let fixture = try ChatDatabaseFixture()
     defer { fixture.cleanup() }
@@ -132,7 +177,7 @@ import Testing
     // Cursor already past the row so the main query returns nothing; only the
     // seeded pending entry drives this tick.
     let watcher = try fixtureEventWatcher(fixture: fixture, lastRowID: rowID)
-    watcher.pendingUnresolvedNewMessageRowIDs[rowID] = Date().addingTimeInterval(-11)
+    watcher.pendingUnresolvedNewMessageRowIDs[rowID] = Date().addingTimeInterval(-86_401)
 
     let events = try await watcher.collectMessageUpdateEvents()
 
@@ -448,7 +493,7 @@ import Testing
     let now = Date()
     watcher.pendingUnresolvedNewMessageRowIDs[rowA] = now
     watcher.pendingUnresolvedNewMessageRowIDs[rowB] = now
-    watcher.pendingUnresolvedNewMessageRowIDs[rowC] = now.addingTimeInterval(-11)
+    watcher.pendingUnresolvedNewMessageRowIDs[rowC] = now.addingTimeInterval(-86_401)
 
     let events = try await collectAndCommit(watcher)
     let eventObject = try firstMessageEventObject(in: events)
