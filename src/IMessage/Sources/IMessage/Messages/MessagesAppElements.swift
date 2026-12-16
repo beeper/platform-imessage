@@ -25,13 +25,18 @@ private struct CharacterPickerPopover {
         return popover
     }
 
-    private func focusedPopover() -> Accessibility.Element? {
+    func focusedSearchField() -> Accessibility.Element? {
         guard let focused = try? app.focusedElement(),
               Self.isSearchTextField(focused),
               let popover = try? focused.parent(),
               Self.isPopover(popover)
         else { return nil }
-        return popover
+        return focused
+    }
+
+    private func focusedPopover() -> Accessibility.Element? {
+        guard let searchField = focusedSearchField() else { return nil }
+        return try? searchField.parent()
     }
 
     func describeForFailure() -> String {
@@ -679,6 +684,31 @@ final class MessagesAppElements {
             try await find("characterPickerSearchField") {
                 let popover = try await characterPickerPopover
                 return characterPickerPopoverLocator.searchField(in: popover)
+            }
+        }
+    }
+
+    var focusedCharacterPickerSearchField: Accessibility.Element? {
+        characterPickerPopoverLocator.focusedSearchField()
+    }
+
+    var openCharacterPickerSearchField: Accessibility.Element? {
+        get async {
+            if let searchField = focusedCharacterPickerSearchField {
+                return searchField
+            }
+            return try? await characterPickerSearchField
+        }
+    }
+
+    var hasOpenReactionOverlay: Bool {
+        get async {
+            guard let firstChild = try? await iOSContentGroupFirstChild,
+                  let children = try? firstChild.children()
+            else { return false }
+            return children.contains {
+                let id = try? $0.identifier()
+                return id == "TapbackPickerCollectionView" || id == "Sticker"
             }
         }
     }

@@ -873,6 +873,13 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         if !messageCell.overlay {
             _ = try? await closeReplyTranscriptView()
         }
+        if let searchField = elements.focusedCharacterPickerSearchField {
+            log.notice("Closing lingering emoji picker popover before selecting message cell")
+            await closeCharacterPickerPopover(searchField: searchField)
+        } else if await elements.hasOpenReactionOverlay {
+            log.notice("Closing lingering tapback picker overlay before selecting message cell")
+            await closeTapbackOverlayIfOpen()
+        }
 
         func currentMessageCell() async throws -> (cell: Accessibility.Element?, transcript: Accessibility.Element) {
             if messageCell.overlay {
@@ -988,32 +995,35 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             log.error("Emoji picker not found: \(elements.describeCharacterPickerFailure())")
                             throw error
                         }
-                        try searchField.value(assign: search.query)
                         do {
-                            _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
-                                try await elements.characterPickerSearchResult(search)
+                            try searchField.value(assign: search.query)
+                            do {
+                                _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
+                                    try await elements.characterPickerSearchResult(search)
+                                }
+                            } catch {
+                                throw ReactionSearchError(emoji: emoji, underlying: error)
+                            }
+                            // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
+                            try keyPresser.downArrow()
+                            // 6 columns in the character picker matrix
+                            let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: 6)
+                            // navigate to the emoji
+                            for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
+                            for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
+                            try await Task.sleep(forTimeInterval: 0.1) // wait for selection
+                            try keyPresser.return() // select
+                            if supportsSkinToneVariants {
+                                try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
+                                if let twoPersonResult = elements.twoPersonSkinToneResult(for: emoji) {
+                                    try twoPersonResult.press()
+                                } else {
+                                    try keyPresser.return() // always select default skin tone
+                                }
                             }
                         } catch {
-                            try? searchField.value(assign: "")
-                            try? keyPresser.escape()
-                            throw ReactionSearchError(emoji: emoji, underlying: error)
-                        }
-                        // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
-                        try keyPresser.downArrow()
-                        // 6 columns in the character picker matrix
-                        let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: 6)
-                        // navigate to the emoji
-                        for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
-                        for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
-                        try await Task.sleep(forTimeInterval: 0.1) // wait for selection
-                        try keyPresser.return() // select
-                        if supportsSkinToneVariants {
-                            try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
-                            if let twoPersonResult = elements.twoPersonSkinToneResult(for: emoji) {
-                                try twoPersonResult.press()
-                            } else {
-                                try keyPresser.return() // always select default skin tone
-                            }
+                            await closeCharacterPickerPopover(searchField: searchField)
+                            throw error
                         }
                     } else {
                         try await openReactionPicker(messageCell: $0)
@@ -1418,6 +1428,49 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             }
         }
         try await Task.sleep(forTimeInterval: 0.4) // wait for animation still
+    }
+
+    @discardableResult
+    private func closeCharacterPickerPopover(searchField: Accessibility.Element) async -> Bool {
+        let popover = try? searchField.parent()
+        for _ in 0..<2 {
+            if ((try? searchField.value()) as? String)?.isEmpty == false {
+                try? searchField.value(assign: "")
+                try? await Task.sleep(forTimeInterval: 0.05)
+            }
+            try? keyPresser.escape()
+            let deadline = Date().addingTimeInterval(0.5)
+            repeat {
+                guard (try? await Task.sleep(forTimeInterval: 0.05)) != nil else { return false }
+                if elements.focusedCharacterPickerSearchField == nil, (try? popover?.role()) == nil {
+                    await closeTapbackOverlayIfOpen()
+                    return true
+                }
+            } while Date() < deadline
+        }
+        return false
+    }
+
+    private func closeTapbackOverlayIfOpen() async {
+        guard await elements.hasOpenReactionOverlay else { return }
+        try? keyPresser.escape()
+        let deadline = Date().addingTimeInterval(1.0)
+        repeat {
+            guard (try? await Task.sleep(forTimeInterval: 0.05)) != nil else { return }
+            if await !elements.hasOpenReactionOverlay { return }
+        } while Date() < deadline
+    }
+
+    func closeCharacterPickerPopoverIfOpen() async {
+        try? await withAutomation {
+            if let searchField = await elements.openCharacterPickerSearchField {
+                log.notice("Closing lingering emoji picker popover")
+                await closeCharacterPickerPopover(searchField: searchField)
+            } else if await elements.hasOpenReactionOverlay {
+                log.notice("Closing lingering tapback picker overlay")
+                await closeTapbackOverlayIfOpen()
+            }
+        }
     }
 
     private func waitUntilReplyTranscriptVisible() async throws {
