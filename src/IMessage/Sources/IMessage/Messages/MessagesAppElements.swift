@@ -193,6 +193,22 @@ final class MessagesAppElements {
         }
     }
 
+    static func isMessageCell(_ cell: Accessibility.Element, showing content: MessageCellContent) -> Bool {
+        guard let description = try? cell.localizedDescription() else { return false }
+        let isFromMe = LocalizedStrings.ownMessageSenders.contains { description.hasPrefix("\($0), ") }
+        return isFromMe == content.isFromMe && "\(description), ".contains(", \(content.text), ")
+    }
+
+    static func messageCell(showing content: MessageCellContent, in transcriptView: Accessibility.Element) throws -> Accessibility.Element {
+        let matches = try transcriptView.children().filter {
+            isMessageCell($0, showing: content) && ((try? isMessageContainerCell($0)) ?? false)
+        }
+        guard matches.count == 1 else {
+            throw ErrorMessage("Found \(matches.count) message cells showing the target message instead of one")
+        }
+        return try matches[0].children[0]
+    }
+
     static func firstSelectedMessageCell(in transcriptView: Accessibility.Element) throws -> Accessibility.Element? {
         // selectedChildren wont work here
         // transcriptView.children().first { (try? $0.selectedChildren[0]) != nil }?.children[0]

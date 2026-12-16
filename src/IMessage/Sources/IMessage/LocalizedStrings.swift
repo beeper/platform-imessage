@@ -107,6 +107,9 @@ public enum LocalizedStrings {
     static let reactionQuestionMark = accessibilityString("acknowledgment.type.question.mark")
     static let addEmojiTapback = chatString("ACCESSIBILITY_ADD_EMOJI_TAPBACK")
     static let reply = accessibilityString("balloon.message.reply")
+    static let yourIMessage = accessibilityString("balloon.your.imessage")
+    static let yourTextMessage = accessibilityString("balloon.your.textmessage")
+    static let ownMessageSenders = [yourIMessage, yourTextMessage]
     static let undoSend = chatString("UNDO_SEND_ACTION")
 
     /// "Send edit"

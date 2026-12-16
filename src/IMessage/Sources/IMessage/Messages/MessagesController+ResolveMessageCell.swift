@@ -48,6 +48,23 @@ extension MessagesController {
         let parts = message.parts
         let targetPart = parts.first { $0.index.rawValue == targetPartIndex }
 
+        if isReply, !overlay {
+            guard let targetPart, !targetPart.replacedWithObject,
+                  let text = targetPart.attributedSubstring.string.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            else {
+                throw ErrorMessage("Could not find text to match the reply's message cell")
+            }
+            return MessageCell(
+                messageGUID: messageGUID,
+                partIndex: partIndex,
+                axOffset: 0,
+                cellID: cellID,
+                cellRole: nil,
+                overlay: false,
+                content: MessageCellContent(text: text, isFromMe: message.isFromMe)
+            )
+        }
+
         switch resolveMessageCellResolution(
             partIndex: partIndex,
             partCount: parts.count,
