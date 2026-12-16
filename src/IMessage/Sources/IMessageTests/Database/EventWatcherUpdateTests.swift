@@ -611,3 +611,66 @@ private func firstAttachment(in messageObject: JSONObject) throws -> JSONObject 
     let attachments = try #require(messageObject["attachments"] as? [JSONObject])
     return try #require(attachments.first)
 }
+
+@Test func receiptOnOutgoingRowOverridesStaleStatus() throws {
+    let fixture = try ChatDatabaseFixture()
+    defer { fixture.cleanup() }
+    let now = Int(Date().timeIntervalSinceReferenceDate * 1_000_000_000)
+    try fixture.insertMessage(rowID: 1, text: "fixture", date: now)
+    try fixture.insertChatJoin(messageRowID: 1, messageDate: now)
+
+    func status(_ fromMe: Int = 1, delivered: Int = 0, dateDelivered: Int = 0, dateRead: Int = 0,
+                sent: Int = 0, error: Int = 4) throws -> PlatformSDK.Message {
+        try fixture.database.execute(sqlWithoutEscaping: """
+            UPDATE message SET is_from_me = ?, is_delivered = ?, date_delivered = ?,
+                date_read = ?, is_sent = ?, error = ? WHERE ROWID = 1
+            """, fromMe, delivered, dateDelivered, dateRead, sent, error)
+        let row = try #require(try fixture.imDatabase.mappedMessageRows(rowIDs: [1]).first)
+        let mapper = Mapper(messageRow: row, attachmentRows: [], reactionRows: [],
+                            currentUserID: "fixture-self@example.invalid", accountID: "default")
+        return try #require(try mapper.mapMessage().first)
+    }
+
+    let receipts = try [
+        status(delivered: 1), status(dateDelivered: now), status(dateRead: now),
+        status(dateRead: now, error: 0)
+    ]
+    for message in receipts {
+        #expect(message.isDelivered == true)
+        #expect(message.isErrored == false)
+        #expect(message.sendStatus == nil)
+    }
+    #expect(try status().isErrored == true)
+    #expect(try status(sent: 1, error: 0).isDelivered == false)
+    #expect(try status(error: 0).sendStatus != nil)
+    // Reading an incoming message is not an outgoing delivery receipt.
+    #expect(try status(0, dateRead: now).isDelivered == false)
+}
+
+@Test func lateReceiptClearsStaleErrorAfterEventCommit() async throws {
+    let fixture = try ChatDatabaseFixture()
+    defer { fixture.cleanup() }
+    let now = Int(Date().timeIntervalSinceReferenceDate * 1_000_000_000)
+    try fixture.insertMessage(rowID: 1, text: "fixture", date: now)
+    try fixture.insertChatJoin(messageRowID: 1, messageDate: now)
+    try fixture.database.execute(sqlWithoutEscaping:
+        "UPDATE message SET is_from_me = 1, is_sent = 0, error = 4 WHERE ROWID = 1")
+    let watcher = try fixtureEventWatcher(fixture: fixture, lastRowID: 0)
+    let first = try await collectAndCommit(watcher)
+    #expect(try firstMessageEntry(in: firstMessageEventObject(in: first))["isErrored"] as? Bool == true)
+    try #require(watcher.pendingSendStatusCandidates[1] != nil)
+
+    // Only date_delivered changes. None of the row, read or edit cursors move.
+    try fixture.database.execute(sqlWithoutEscaping:
+        "UPDATE message SET date_delivered = ? WHERE ROWID = 1", now + 1)
+    _ = try await watcher.collectMessageUpdateEvents() // Simulate an interrupted callback.
+    #expect(watcher.pendingSendStatusCandidates[1] != nil)
+    let events = try await collectAndCommit(watcher)
+    let entry = try firstMessageEntry(in: firstMessageEventObject(in: events))
+    #expect(entry["id"] as? String == "message-1")
+    #expect(entry["isDelivered"] as? Bool == true)
+    #expect(entry["isErrored"] as? Bool == false)
+    #expect(entry["sendStatus"] is NSNull)
+    #expect(watcher.pendingSendStatusCandidates[1] == nil)
+    #expect(try await collectAndCommit(watcher).isEmpty)
+}

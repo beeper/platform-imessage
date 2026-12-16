@@ -11,6 +11,12 @@ func appleDateMilliseconds(_ appleDate: Int?) -> Int64? {
 }
 
 extension MappedMessageRow {
+    // A native receipt on this outgoing row can coexist with an old error
+    // or an unset is_sent flag. Incoming date_read is a local action.
+    var hasOutgoingReceipt: Bool {
+        isFromMe == 1 && (isDelivered == 1 || (dateDelivered ?? 0) > 0 || (dateRead ?? 0) > 0)
+    }
+
     var isOutgoingSendCandidate: Bool {
         isFromMe == 1
             && itemType == 0
