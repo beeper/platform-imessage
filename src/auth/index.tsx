@@ -326,6 +326,11 @@ const ChecklistPage: React.FC<Props> = props => {
           {!showMore && <div onClick={() => setShowMore(true)} className="show-more-button">Need help?</div>}
         </div>
         <div className="imessage-auth-well">
+          {REQUIRES_FULL_DISK_ACCESS && (
+            <div className="restart-note">
+              macOS may ask you to quit and reopen Beeper. After it reopens, you'll come back here to finish.
+            </div>
+          )}
           {checklistItems.map(i => (
             <>
               <ChecklistItem key={i.title} {...i} Tooltip={Tooltip}>
