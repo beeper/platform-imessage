@@ -294,7 +294,8 @@ public final class PlatformAPI {
         return try await withMessageSendLock {
             let lastRowID = try await performControllerOperation(
                 name: "sendMessage",
-                retries: quotedMessageID == nil ? 1 : 2,
+                // An AX timeout cannot tell us whether Return reached Messages.
+                retries: filePath != nil ? 0 : (quotedMessageID == nil ? 1 : 2),
                 prepareAttempt: { try await self.lastMessageRowID() }
             ) { controller in
                 try await controller.sendMessage(
