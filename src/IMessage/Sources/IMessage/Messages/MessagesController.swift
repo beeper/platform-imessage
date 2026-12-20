@@ -274,16 +274,17 @@ final class MessagesController {
         try await selectThread(threadID)
     }
 
-    private func selectThread(_ threadID: String) async throws {
-        try await openAndWaitForSelection(try MessagesDeepLink(threadID: threadID, body: nil), threadID: threadID)
-        try await selectExistingThreadIfComposing(threadID)
+    @discardableResult
+    private func selectThread(_ threadID: String) async throws -> Bool {
+        let rowVerified = try await openAndWaitForSelection(try MessagesDeepLink(threadID: threadID, body: nil), threadID: threadID)
+        return try await selectExistingThreadIfComposing(threadID) ?? rowVerified
     }
 
-    private func selectExistingThreadIfComposing(_ threadID: String) async throws {
+    private func selectExistingThreadIfComposing(_ threadID: String) async throws -> Bool? {
         guard let selectedCell = await elements.selectedThreadCell, selectedCell.isInViewport,
               try threadCellAction(threadCell: selectedCell, action: .delete) == nil
-        else { return }
-        try await openAndWaitForSelection(try MessagesDeepLink(existingThreadID: threadID), threadID: threadID)
+        else { return nil }
+        return try await openAndWaitForSelection(try MessagesDeepLink(existingThreadID: threadID), threadID: threadID)
     }
 
     private static let messagesAppName = FileManager.default.displayName(atPath: "/System/Applications/Messages.app")
@@ -404,10 +405,11 @@ final class MessagesController {
         return false
     }
 
-    private func openAndWaitForSelection(_ deepLink: MessagesDeepLink, threadID: String, reopening: Bool = true) async throws {
+    @discardableResult
+    private func openAndWaitForSelection(_ deepLink: MessagesDeepLink, threadID: String, reopening: Bool = true) async throws -> Bool {
         guard Defaults.imessage.bool(forKey: DefaultsKeys.misfirePrevention) else {
             try await openDeepLink(deepLink)
-            return
+            return true
         }
         let threadLabels = (try? predictWindowTitles(forChatGUID: threadID)).map { Set($0.map(\.collapsingWhitespace)) }
         let before = await currentSelection()
@@ -416,10 +418,12 @@ final class MessagesController {
         try await openDeepLink(deepLink)
         if threadLabels == nil, recordedBeforeOpening,
            before.rowLabel == nil || before.rowLabel == before.windowTitle || before.rowName == before.windowTitle {
-            return try await assertSelectedThread(threadID: threadID, since: openedAt)
+            try await assertSelectedThread(threadID: threadID, since: openedAt)
+            return true
         }
         if await waitForSelection(of: threadLabels, awayFrom: before) {
-            return try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
+            try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
+            return true
         }
 
         if let threadLabels {
@@ -432,7 +436,8 @@ final class MessagesController {
                 openedAt = Date()
                 try await openDeepLink(try MessagesDeepLink(existingThreadID: threadID))
                 if await waitForSelection(of: threadLabels, awayFrom: before) {
-                    return try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
+                    try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
+                    return true
                 }
                 guard await messagesSelected(threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening) else {
                     await logSelectionMismatch(threadID: threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening)
@@ -440,13 +445,15 @@ final class MessagesController {
                 }
             }
             log.warning("Messages selected the chat, but its title or row didn't match the predicted names")
-            return
+            let now = await currentSelection()
+            return now.rowLabel != nil && showsOneConversation(now)
+                && (recordedBeforeOpening || now.rowLabel != before.rowLabel || now.windowTitle != before.windowTitle)
         }
 
         let now = await currentSelection()
         if messagesRecordsSelection(of: threadID),
            now.rowLabel == nil || now.rowLabel == now.windowTitle || now.rowName == now.windowTitle {
-            return
+            return true
         }
         guard reopening else { throw ErrorMessage("Messages didn't switch to the chat") }
         log.warning("Messages didn't visibly switch chats, reopening the chat by id")
@@ -456,6 +463,7 @@ final class MessagesController {
             throw ErrorMessage("Messages didn't switch to the chat")
         }
         try await assertSelectedThread(threadID: threadID, since: openedAt)
+        return true
     }
 
     init(windowCoordinator suppliedCoordinator: WindowCoordinator? = nil, reportErrorMessage: @escaping (_ txt: String) -> Void) async throws {
@@ -1201,19 +1209,40 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
      3. when less than 9 pinned threads: pin thread, #2, unpin               (reliable)
      4. threadCell.press() action hack                                       (unreliable)
      */
-    func toggleThreadRead(threadID: String, read: Bool, isAlreadyDone: (@Sendable () async throws -> Bool)? = nil) async throws {
+    @discardableResult
+    func toggleThreadRead(threadID: String, read: Bool, isAlreadyDone: (@Sendable () async throws -> Bool)? = nil) async throws -> String {
         let startTime = Date()
         defer { log.debug("toggleThreadRead took \(startTime.timeIntervalSinceNow * -1000)ms") }
 
-        try await withAutomation {
-            try await selectThread(threadID)
-            if let isAlreadyDone, try await isAlreadyDone() { return }
+        return try await withAutomation {
+            let rowVerified = try await selectThread(threadID)
+            if let isAlreadyDone, try await isAlreadyDone() { return "already-read" }
             if isVenturaOrUp {
-                if read, let threadCell = await elements.selectedThreadCell, threadCell.isInViewport {
-                    if let rowAction = try? threadCellAction(threadCell: threadCell, action: .markAsRead) { return try rowAction() }
-                    if (try? threadCellAction(threadCell: threadCell, action: .markAsUnread)) != nil { return }
+                if read {
+                    if !rowVerified {
+                        try keyPresser.commandShiftU()
+                        return "hotkey(row=mismatch)"
+                    }
+                    if let threadCell = await elements.selectedThreadCell {
+                        if threadCell.isInViewport {
+                            if let rowAction = try? threadCellAction(threadCell: threadCell, action: .markAsRead) {
+                                try rowAction()
+                                return "row-action"
+                            }
+                            if (try? threadCellAction(threadCell: threadCell, action: .markAsUnread)) != nil {
+                                return "row-already-read"
+                            }
+                            try keyPresser.commandShiftU()
+                            return "hotkey(row=no-action)"
+                        }
+                        try keyPresser.commandShiftU()
+                        return "hotkey(row=offscreen)"
+                    }
+                    try keyPresser.commandShiftU()
+                    return "hotkey(row=nil)"
                 }
-                return try keyPresser.commandShiftU()
+                try keyPresser.commandShiftU()
+                return "hotkey(mark-unread)"
             }
             let action = read ? ThreadAction.markAsRead : ThreadAction.markAsUnread
             if Defaults.isSelectedThreadCellPinned() {
@@ -1249,6 +1278,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             } else {
                 try await markAsReadWithPressHack(threadID: threadID)
             }
+            return "legacy"
         }
     }
 
