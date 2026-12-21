@@ -784,14 +784,23 @@ public final class PlatformAPI {
             ) { controller in
                 try await controller.setReaction(threadID: threadID, messageID: messageID, reactionName: reaction, on: on)
             } afterAttempt: { lastRowID in
-                _ = try await self.waitForMessageSend(
-                    threadID: threadID,
-                    expectedLinkedMessageID: messageID,
-                    text: nil,
-                    lastRowID: lastRowID,
-                    timeout: reactionSendTimeout,
-                    reactionsOnly: true
-                )
+                do {
+                    _ = try await self.waitForMessageSend(
+                        threadID: threadID,
+                        expectedLinkedMessageID: messageID,
+                        text: nil,
+                        lastRowID: lastRowID,
+                        timeout: reactionSendTimeout,
+                        reactionsOnly: true
+                    )
+                } catch {
+                    if !(error is CancellationError) {
+                        try? await self.withMessagesController { controller in
+                            await controller.closeReactionPickersIfOpen()
+                        }
+                    }
+                    throw error
+                }
             }
         }
     }

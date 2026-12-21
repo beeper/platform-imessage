@@ -58,6 +58,11 @@ extension PlatformAPI {
         }
     }
 
+    struct MappedRowMessages {
+        let messages: [PlatformSDK.Message]
+        let awaitsRichLinkAttachments: Bool
+    }
+
     nonisolated static func mapAndHashMessagesByRowID(
         messageRows: [MappedMessageRow],
         attachmentRows: [MappedAttachmentRow],
@@ -65,6 +70,22 @@ extension PlatformAPI {
         currentUserID: String,
         accountID: String
     ) throws -> [Int: [PlatformSDK.Message]] {
+        try mapAndHashMessagesWithHydrationByRowID(
+            messageRows: messageRows,
+            attachmentRows: attachmentRows,
+            reactionRows: reactionRows,
+            currentUserID: currentUserID,
+            accountID: accountID
+        ).mapValues(\.messages)
+    }
+
+    nonisolated static func mapAndHashMessagesWithHydrationByRowID(
+        messageRows: [MappedMessageRow],
+        attachmentRows: [MappedAttachmentRow],
+        reactionRows: [MappedReactionMessageRow],
+        currentUserID: String,
+        accountID: String
+    ) throws -> [Int: MappedRowMessages] {
         guard !messageRows.isEmpty else {
             return [:]
         }
@@ -72,17 +93,23 @@ extension PlatformAPI {
         let attachmentRowsByMessageID = Dictionary(grouping: attachmentRows, by: \.msgRowID)
         let reactionRowsByMessageGUID = Dictionary(grouping: reactionRows, by: { parseAssociatedMessageTarget($0.associatedMessageGUID).messageGUID })
 
-        var messagesByRowID = [Int: [PlatformSDK.Message]]()
+        var resultsByRowID = [Int: MappedRowMessages]()
         for messageRow in messageRows {
-            messagesByRowID[messageRow.rowID] = try mapAndHashMessage(
+            var awaitsRichLinkAttachments = false
+            let messages = try mapAndHashMessage(
                 messageRow: messageRow,
                 attachmentRows: attachmentRowsByMessageID[messageRow.rowID] ?? [],
                 reactionRows: reactionRowsByMessageGUID[messageRow.guid] ?? [],
                 currentUserID: currentUserID,
-                accountID: accountID
+                accountID: accountID,
+                awaitsRichLinkAttachments: &awaitsRichLinkAttachments
+            )
+            resultsByRowID[messageRow.rowID] = MappedRowMessages(
+                messages: messages,
+                awaitsRichLinkAttachments: awaitsRichLinkAttachments
             )
         }
-        return messagesByRowID
+        return resultsByRowID
     }
 
     nonisolated static func mapAndHashMessage(
@@ -92,6 +119,25 @@ extension PlatformAPI {
         currentUserID: String,
         accountID: String
     ) throws -> [PlatformSDK.Message] {
+        var ignored = false
+        return try mapAndHashMessage(
+            messageRow: messageRow,
+            attachmentRows: attachmentRows,
+            reactionRows: reactionRows,
+            currentUserID: currentUserID,
+            accountID: accountID,
+            awaitsRichLinkAttachments: &ignored
+        )
+    }
+
+    nonisolated private static func mapAndHashMessage(
+        messageRow: MappedMessageRow,
+        attachmentRows: [MappedAttachmentRow],
+        reactionRows: [MappedReactionMessageRow],
+        currentUserID: String,
+        accountID: String,
+        awaitsRichLinkAttachments: inout Bool
+    ) throws -> [PlatformSDK.Message] {
         let mapper = Mapper(
             messageRow: messageRow,
             attachmentRows: attachmentRows,
@@ -99,7 +145,8 @@ extension PlatformAPI {
             currentUserID: currentUserID,
             accountID: accountID
         )
-        let mapped = try mapper.mapMessage().filter { shouldKeepForAPI($0) }
+        let mapped = try mapper.mapMessage(awaitsRichLinkAttachments: &awaitsRichLinkAttachments)
+            .filter { shouldKeepForAPI($0) }
         return mapped.map(hashMessage)
     }
 

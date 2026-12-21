@@ -11,6 +11,12 @@ struct Mapper {
     let accountID: String
 
     func mapMessage() throws -> [PlatformSDK.Message] {
+        var ignored = false
+        return try mapMessage(awaitsRichLinkAttachments: &ignored)
+    }
+
+    func mapMessage(awaitsRichLinkAttachments: inout Bool) throws -> [PlatformSDK.Message] {
+        awaitsRichLinkAttachments = false
         guard messageRow.scheduleType == 0 else {
             return []
         }
@@ -46,7 +52,8 @@ struct Mapper {
             payloadProps(
                 from: payloadData,
                 messageAttachments: attachments,
-                bundleKind: bundleKind
+                bundleKind: bundleKind,
+                awaitsRichLinkAttachments: &awaitsRichLinkAttachments
             ).apply(to: &partialMessage)
         }
 
