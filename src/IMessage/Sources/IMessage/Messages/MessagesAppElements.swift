@@ -687,6 +687,69 @@ final class MessagesAppElements {
         characterPickerPopoverLocator.describeForFailure()
     }
 
+    private func pasteMenuItem() -> Accessibility.Element? {
+        guard let menuBar = try? app.attribute(Accessibility.Names.AttributeName<Accessibility.Element>(kAXMenuBarAttribute))(),
+              let barItems = try? menuBar.children(),
+              let editBarItem = barItems.first(where: { (try? $0.identifier()) == "com.apple.menu.edit" }),
+              let menus = try? editBarItem.children()
+        else { return nil }
+        for menu in menus {
+            if let item = (try? menu.children())?.first(where: { (try? $0.identifier()) == "paste:" }) {
+                return item
+            }
+        }
+        return nil
+    }
+
+    func describePasteFailure(initialField: Accessibility.Element, currentField: Accessibility.Element) -> String {
+        let fieldFocused = (try? initialField.isFocused()).map(String.init) ?? "?"
+        let fieldRole = "\((try? initialField.role()) ?? "?")/\((try? initialField.subrole()) ?? "?")"
+        let fieldSameAfterRefresh = initialField == currentField
+        let focused: String
+        if let element = try? app.focusedElement() {
+            let parentRole = (try? element.parent()).flatMap { try? $0.role() } ?? "?"
+            let role = (try? element.role()) ?? "?"
+            let subrole = (try? element.subrole()) ?? "?"
+            let roleDescription = (try? element.roleDescription()) ?? "?"
+            let frame = (try? element.frame()).map { "\($0)" } ?? "?"
+            focused = "\(role)/\(subrole) \"\(roleDescription)\" parent=\(parentRole) frame=\(frame) sameAsInitial=\(element == initialField) sameAsCurrent=\(element == currentField)"
+        } else {
+            focused = "none"
+        }
+        let pasteMenu: String
+        if let item = pasteMenuItem() {
+            let enabled = (try? item.isEnabled()).map(String.init) ?? "?"
+            let cmdChar = (try? item.attribute(Accessibility.Names.AttributeName<String>(kAXMenuItemCmdCharAttribute))()) ?? "?"
+            let cmdMods = (try? item.attribute(Accessibility.Names.AttributeName<Int>(kAXMenuItemCmdModifiersAttribute))()).map(String.init) ?? "?"
+            pasteMenu = "enabled=\(enabled) cmd=\(cmdChar)/\(cmdMods)"
+        } else {
+            pasteMenu = "missing"
+        }
+        let window = currentMainWindow
+        let hasSheet = window?.firstChild(withRole: \.sheet) != nil
+        let hasTapback = (try? window?.children().first(where: {
+            let (subrole, role) = (try? $0.fetchOptional(\.subrole, \.role)) ?? (nil, nil)
+            return subrole == "iOSContentGroup" && role == NSAccessibility.Role.group.rawValue
+        })?.children().first?.children().contains {
+            let id = try? $0.identifier()
+            return id == "TapbackPickerCollectionView" || id == "Sticker"
+        }) ?? false
+        let windows = ((try? Window.listDescriptions(.all, excludeDesktopElements: true)) ?? [])
+            .filter { $0.owner == runningApp.processIdentifier }
+            .map { window -> String in
+                let b = window.bounds
+                return "\(window.window.raw) layer=\(window.layer) \(Int(b.width))x\(Int(b.height))@\(Int(b.minX)),\(Int(b.minY)) onscreen=\(window.isOnscreen.map { "\($0)" } ?? "?") alpha=\(window.alpha)"
+            }
+        return [
+            "field=[role=\(fieldRole) focused=\(fieldFocused) sameAfterRefresh=\(fieldSameAfterRefresh)]",
+            "focused=\(focused)",
+            "pasteMenu=[\(pasteMenu)]",
+            "sheet=\(hasSheet)",
+            "tapback=\(hasTapback)",
+            "windows=[\(windows.joined(separator: ", "))]",
+        ].joined(separator: " ")
+    }
+
     func twoPersonSkinToneResult(for emoji: Character) -> Accessibility.Element? {
         for window in allWindows {
             let buttons = ((try? window.children()) ?? []).filter { (try? $0.role()) == Accessibility.Role.button }
