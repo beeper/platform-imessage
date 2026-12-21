@@ -702,6 +702,19 @@ final class MessagesAppElements {
         }
     }
 
+    var focusedCharacterPickerSearchField: Accessibility.Element? {
+        characterPickerPopoverLocator.focusedSearchField()
+    }
+
+    var openCharacterPickerSearchField: Accessibility.Element? {
+        get async {
+            if let searchField = focusedCharacterPickerSearchField {
+                return searchField
+            }
+            return try? await characterPickerSearchField
+        }
+    }
+
     func describeCharacterPickerFailure() -> String {
         characterPickerPopoverLocator.describeForFailure()
     }
