@@ -59,9 +59,11 @@ class KeyPresser {
         }
     }
 
-    private func pressMappedKey(_ key: Character, flags: CGEventFlags? = nil, onMainThread: Bool) throws {
-        guard let keyCode = perform(onMainThread: true, { keyCodeForCharacter(key) }) else { return }
+    @discardableResult
+    private func pressMappedKey(_ key: Character, flags: CGEventFlags? = nil, onMainThread: Bool) throws -> UInt16? {
+        guard let keyCode = perform(onMainThread: true, { keyCodeForCharacter(key) }) else { return nil }
         try press(key: CGKeyCode(keyCode), flags: flags, onMainThread: onMainThread)
+        return keyCode
     }
 
     func `return`(onMainThread: Bool = false) throws {
@@ -80,7 +82,8 @@ class KeyPresser {
         try press(key: CGKeyCode(kVK_RightArrow), onMainThread: onMainThread)
     }
 
-    func commandV(onMainThread: Bool = false) throws {
+    @discardableResult
+    func commandV(onMainThread: Bool = false) throws -> UInt16? {
         // sending CGKeyCode(kVK_ANSI_V) won't work on non-qwerty layouts where V key is in a different place
         try pressMappedKey("v", flags: .maskCommand, onMainThread: onMainThread)
     }

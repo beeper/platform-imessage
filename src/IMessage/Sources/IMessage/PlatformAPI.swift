@@ -435,14 +435,14 @@ public final class PlatformAPI {
         }
         try await retry(retries: 1, interval: 1) { attempt in
             if attempt > 0, try await readNow() { return }
-            try await withMessagesController { controller in
+            let path: String = try await withMessagesController { controller in
                 onStart()
-                guard try await !readNow() else { return }
-                try await controller.toggleThreadRead(threadID: threadID, read: true, isAlreadyDone: readNow)
+                guard try await !readNow() else { return "already-read" }
+                return try await controller.toggleThreadRead(threadID: threadID, read: true, isAlreadyDone: readNow)
             }
             try await retry(withTimeout: readReceiptLandTimeout, interval: 0.1) {
                 guard try await readNow() else {
-                    throw ErrorMessage("Messages didn't mark \(publicThreadID) read")
+                    throw ErrorMessage("Messages didn't mark \(publicThreadID) read (\(path))")
                 }
             }
         } onError: { _, retriesLeft, error in

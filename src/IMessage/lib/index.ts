@@ -95,7 +95,7 @@ export declare class NativePlatformAPI {
 }
 
 export type NativeMacPermissions = {
-  getAccessibilityPermissionLabel: () => Promise<string>
+  getPermissionLabel: (authType: NativeMacPermissionAuthType) => Promise<string>
   getAuthStatus: (authType: NativeMacPermissionAuthType) => NativeMacPermissionAuthStatus
   askForAccessibilityAccess: () => void
   askForContactsAccess: () => Promise<NativeMacPermissionAuthStatus>

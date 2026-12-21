@@ -44,7 +44,7 @@ extension MessagesController {
 
     func sendMessage(threadID: String, text: String?, filePath: String?, quotedMessageID: String?) async throws {
         let quotedMessage: MessageCell? = if let quotedMessageID {
-            try resolveMessageCell(threadID: threadID, platformMessageID: quotedMessageID)
+            try resolveMessageCell(threadID: threadID, platformMessageID: quotedMessageID, allowOverlayForReply: true)
         } else {
             nil
         }
@@ -52,14 +52,20 @@ extension MessagesController {
         try await sendMessage(threadID: threadID, addresses: nil, text: text, filePath: filePath, quotedMessage: quotedMessage)
     }
 
-    private func resolveMessageCell(threadID: String, platformMessageID messageID: String, allowOverlay: Bool = true) throws -> MessageCell {
+    private func resolveMessageCell(
+        threadID: String,
+        platformMessageID messageID: String,
+        allowOverlay: Bool = true,
+        allowOverlayForReply: Bool = false
+    ) throws -> MessageCell {
         let (messageGUID, partIndex) = messageIDParts(fromID: messageID)
 
         return try resolveMessageCell(
             threadID: threadID,
             messageGUID: messageGUID,
             partIndex: partIndex,
-            allowOverlay: allowOverlay
+            allowOverlay: allowOverlay,
+            allowOverlayForReply: allowOverlayForReply
         )
     }
 }
