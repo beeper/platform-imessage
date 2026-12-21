@@ -1469,7 +1469,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                 try await assignToMessageField(messageField, text: text)
                 try await sendMessageInField(messageField)
             } else if let filePath {
-                try await pasteFileInBodyFieldAndSend(messageField, filePath: filePath)
+                try await pasteFileInBodyFieldAndSend(messageField, filePath: filePath, threadID: threadID)
             }
         }
     }
@@ -1561,7 +1561,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     }
                     try await sendMessageInField(messageField)
                 } else if let filePath {
-                    try await pasteFileInBodyFieldAndSend(messageField, filePath: filePath)
+                    try await pasteFileInBodyFieldAndSend(messageField, filePath: filePath, threadID: threadID)
                 }
             }
         }
@@ -1607,30 +1607,29 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
     }
     #endif
 
-    func pasteFileInBodyFieldAndSend(_ messageField: Accessibility.Element, filePath: String) async throws {
-        let fileURL = URL(fileURLWithPath: filePath)
-        var messageField = messageField
-        try? messageField.value(assign: "")
-        try await focusMessageField(messageField) // focus is partially redundant, hitting ⌘ V without focus works too unless another text field is focused
-        let pasteboard = NSPasteboard.general
-        try await pasteboard.withRestoration {
-            pasteboard.setString(fileURL.relativeString, forType: .fileURL)
-            pasteboard.setString(fileURL.lastPathComponent, forType: .string)
-            try keyPresser.commandV()
-            try await retry(withTimeout: 2, interval: 0.05) { () async throws in
-                let charCountResult = Result { try messageField.noOfChars() }
-                guard case let .success(charCount) = charCountResult else {
-                    messageField = try await elements.messageBodyField
-                    throw ErrorMessage("cannot get char count: \(charCountResult)")
+    func pasteFileInBodyFieldAndSend(_ messageField: Accessibility.Element, filePath: String, threadID: String? = nil) async throws {
+        try await focusMessageField(messageField)
+        let selected = Defaults.lastSelectedItemIdentifier()
+        try await AttachmentPaste.send(
+            URL(fileURLWithPath: filePath), board: .general,
+            field: {
+                guard try await self.elements.messageBodyField == messageField,
+                      try messageField.isFocused(),
+                      Defaults.lastSelectedItemIdentifier() == selected,
+                      threadID.map(self.messagesRecordsSelection(of:)) ?? true
+                else { throw AttachmentPaste.Failure.changedField }
+                let count = try messageField.noOfChars()
+                // messageFieldValue synthesizes object markers for unknown AX
+                // types. Here only a marker from the field itself is evidence.
+                do {
+                    return (count, AttachmentPaste.string(try messageField.value()))
+                } catch let error as AccessibilityError where error.code == .noValue {
+                    return (count, "")
                 }
-                // 2 for <OBJ_REPLACEMENT_CHAR> and \n
-                guard charCount == 2 else {
-                    messageField = try await elements.messageBodyField
-                    throw ErrorMessage("file was not pasted: \(charCountResult)")
-                }
-            }
-            try await sendMessageInField(messageField)
-        }
+            },
+            paste: { try self.keyPresser.commandV() },
+            submit: { try self.keyPresser.return() }
+        )
     }
 
     private struct ManualActivationState {
