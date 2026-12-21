@@ -58,6 +58,12 @@ struct MessageCell: Codable {
     let cellID: String?
     let cellRole: String?
     let overlay: Bool
+    var content: MessageCellContent? = nil
+}
+
+struct MessageCellContent: Codable {
+    let text: String
+    let isFromMe: Bool
 }
 
 // used for outgoing communicate from observed AX events to `RunLoopConveyor`
@@ -268,29 +274,33 @@ final class MessagesController {
         try await selectThread(threadID)
     }
 
-    private func selectThread(_ threadID: String) async throws {
-        try await openAndWaitForSelection(try MessagesDeepLink(threadID: threadID, body: nil), threadID: threadID)
-        try await selectExistingThreadIfComposing(threadID)
+    @discardableResult
+    private func selectThread(_ threadID: String) async throws -> Bool {
+        let rowVerified = try await openAndWaitForSelection(try MessagesDeepLink(threadID: threadID, body: nil), threadID: threadID)
+        return try await selectExistingThreadIfComposing(threadID) ?? rowVerified
     }
 
-    private func selectExistingThreadIfComposing(_ threadID: String) async throws {
+    private func selectExistingThreadIfComposing(_ threadID: String) async throws -> Bool? {
         guard let selectedCell = await elements.selectedThreadCell, selectedCell.isInViewport,
               try threadCellAction(threadCell: selectedCell, action: .delete) == nil
-        else { return }
-        try await openAndWaitForSelection(try MessagesDeepLink(existingThreadID: threadID), threadID: threadID)
+        else { return nil }
+        return try await openAndWaitForSelection(try MessagesDeepLink(existingThreadID: threadID), threadID: threadID)
     }
 
     private static let messagesAppName = FileManager.default.displayName(atPath: "/System/Applications/Messages.app")
         .replacingOccurrences(of: ".app", with: "")
+        .collapsingWhitespace
 
     private struct ConversationSelection: Equatable {
+        private static let conversationStates = Set(LocalizedStrings.conversationStates.map(\.collapsingWhitespace))
+
         var rowLabel: String?
         var windowTitle: String?
         var isComposing = false
 
         var rowName: String? {
             guard var parts = rowLabel?.components(separatedBy: ", ") else { return nil }
-            while parts.count > 1, LocalizedStrings.conversationStates.contains(parts[parts.count - 1]) {
+            while parts.count > 1, Self.conversationStates.contains(parts[parts.count - 1]) {
                 parts.removeLast()
             }
             return parts.joined(separator: ", ")
@@ -298,12 +308,12 @@ final class MessagesController {
     }
 
     private func currentSelection() async -> ConversationSelection {
-        let windowTitle = try? await elements.mainWindow.title()
+        let windowTitle = (try? await elements.mainWindow.title())?.collapsingWhitespace
         guard let row = await elements.selectedThreadCell else {
             return ConversationSelection(windowTitle: windowTitle)
         }
-        let rowLabel = (try? row.attribute(Accessibility.Names.AttributeName<[String]>("AXUserInputLabels"))().first)
-            ?? (try? row.localizedDescription())
+        let rowLabel = ((try? row.attribute(Accessibility.Names.AttributeName<[String]>("AXUserInputLabels"))().first)
+            ?? (try? row.localizedDescription()))?.collapsingWhitespace
         let isComposing = row.isInViewport && (try? threadCellAction(threadCell: row, action: .delete)) == nil
         return ConversationSelection(rowLabel: rowLabel, windowTitle: windowTitle, isComposing: isComposing)
     }
@@ -329,14 +339,23 @@ final class MessagesController {
     }
 
     private func messagesRecordsSelection(of threadID: String) -> Bool {
-        Defaults.lastSelectedItemIdentifier()?.hasSuffix("-\(threadID)") == true
+        guard let selected = Defaults.lastSelectedItemIdentifier(),
+              let semicolon = selected.firstIndex(of: ";"),
+              let dash = selected[..<semicolon].lastIndex(of: "-")
+        else { return false }
+        let selectedGUID = String(selected[selected.index(after: dash)...])
+        if selectedGUID == threadID { return true }
+        guard let (service, type, id) = splitThreadID(threadID),
+              let (selectedService, selectedType, selectedID) = splitThreadID(selectedGUID)
+        else { return false }
+        return selectedType == type && selectedID == id && (selectedService == "any" || service == "any")
     }
 
     private func messagesSelected(_ threadID: String, labels: Set<String>?, recordedBeforeOpening: Bool) async -> Bool {
         guard messagesRecordsSelection(of: threadID) else { return false }
         guard recordedBeforeOpening else { return true }
         let now = await currentSelection()
-        guard let labels else { return now.rowLabel == nil || now.rowLabel == now.windowTitle }
+        guard let labels else { return now.rowLabel == nil || now.rowLabel == now.windowTitle || now.rowName == now.windowTitle }
         let namesMatch = [now.windowTitle, now.rowLabel, now.rowName].contains { name in
             name.map { selection(ConversationSelection(rowLabel: $0, windowTitle: $0), matches: labels) } == true
         }
@@ -386,21 +405,25 @@ final class MessagesController {
         return false
     }
 
-    private func openAndWaitForSelection(_ deepLink: MessagesDeepLink, threadID: String, reopening: Bool = true) async throws {
+    @discardableResult
+    private func openAndWaitForSelection(_ deepLink: MessagesDeepLink, threadID: String, reopening: Bool = true) async throws -> Bool {
         guard Defaults.imessage.bool(forKey: DefaultsKeys.misfirePrevention) else {
             try await openDeepLink(deepLink)
-            return
+            return true
         }
-        let threadLabels = try? predictWindowTitles(forChatGUID: threadID)
+        let threadLabels = (try? predictWindowTitles(forChatGUID: threadID)).map { Set($0.map(\.collapsingWhitespace)) }
         let before = await currentSelection()
         let recordedBeforeOpening = messagesRecordsSelection(of: threadID)
         var openedAt = Date()
         try await openDeepLink(deepLink)
-        if threadLabels == nil, recordedBeforeOpening, before.rowLabel == nil || before.rowLabel == before.windowTitle {
-            return try await assertSelectedThread(threadID: threadID, since: openedAt)
+        if threadLabels == nil, recordedBeforeOpening,
+           before.rowLabel == nil || before.rowLabel == before.windowTitle || before.rowName == before.windowTitle {
+            try await assertSelectedThread(threadID: threadID, since: openedAt)
+            return true
         }
         if await waitForSelection(of: threadLabels, awayFrom: before) {
-            return try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
+            try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
+            return true
         }
 
         if let threadLabels {
@@ -413,7 +436,8 @@ final class MessagesController {
                 openedAt = Date()
                 try await openDeepLink(try MessagesDeepLink(existingThreadID: threadID))
                 if await waitForSelection(of: threadLabels, awayFrom: before) {
-                    return try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
+                    try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
+                    return true
                 }
                 guard await messagesSelected(threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening) else {
                     await logSelectionMismatch(threadID: threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening)
@@ -421,13 +445,15 @@ final class MessagesController {
                 }
             }
             log.warning("Messages selected the chat, but its title or row didn't match the predicted names")
-            return
+            let now = await currentSelection()
+            return now.rowLabel != nil && showsOneConversation(now)
+                && (recordedBeforeOpening || now.rowLabel != before.rowLabel || now.windowTitle != before.windowTitle)
         }
 
         let now = await currentSelection()
         if messagesRecordsSelection(of: threadID),
            now.rowLabel == nil || now.rowLabel == now.windowTitle || now.rowName == now.windowTitle {
-            return
+            return true
         }
         guard reopening else { throw ErrorMessage("Messages didn't switch to the chat") }
         log.warning("Messages didn't visibly switch chats, reopening the chat by id")
@@ -437,6 +463,7 @@ final class MessagesController {
             throw ErrorMessage("Messages didn't switch to the chat")
         }
         try await assertSelectedThread(threadID: threadID, since: openedAt)
+        return true
     }
 
     init(windowCoordinator suppliedCoordinator: WindowCoordinator? = nil, reportErrorMessage: @escaping (_ txt: String) -> Void) async throws {
@@ -712,6 +739,30 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
     }
 
+    private func isTapbackPickerOpen() async -> Bool {
+        (try? await elements.iOSContentGroupFirstChild.children().contains {
+            let id = try? $0.identifier()
+            return id == "TapbackPickerCollectionView" || id == "Sticker"
+        }) ?? false
+    }
+
+    private func closeTapbackPicker() async {
+        for _ in 0..<2 {
+            guard !Task.isCancelled, await isTapbackPickerOpen() else { return }
+            try? keyPresser.escape()
+            do {
+                try await retry(withTimeout: 0.5, interval: 0.05) { () async throws in
+                    if await isTapbackPickerOpen() {
+                        throw ErrorMessage("tapback picker still open")
+                    }
+                }
+                return
+            } catch is CancellationError {
+                return
+            } catch {}
+        }
+    }
+
     private func openCustomEmojiReactionPicker(messageCell: Accessibility.Element) async throws {
         if let action = try customMessageAction(messageCell: messageCell, named: LocalizedStrings.addEmojiTapback) {
             try action()
@@ -865,7 +916,14 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             do {
                 found = try await retry(withTimeout: 1, interval: 0.2) { () async throws -> (cell: Accessibility.Element, transcript: Accessibility.Element)? in
                     noMessageCell = false
-                    let (cell, transcript) = try await currentMessageCell()
+                    let (selected, transcript) = try await currentMessageCell()
+                    var cell = selected
+                    if let content = messageCell.content, !(selected.map { MessagesAppElements.isMessageCell($0, showing: content) } ?? false) {
+                        guard selected != cellBeforeOpening || Date() >= acceptsCellBeforeOpeningAt else {
+                            throw ErrorMessage("message cell is still the one from before opening the message")
+                        }
+                        cell = try MessagesAppElements.messageCell(showing: content, in: transcript)
+                    }
                     guard let cell else {
                         noMessageCell = true
                         throw ErrorMessage("message cell nil")
@@ -920,9 +978,12 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     return
                 }
 
-                if case let .custom(emoji) = reaction {
+                if case .custom = reaction {
                     guard isSequoiaOrUp else { throw ErrorMessage("Custom emoji reactions are only supported on macOS 15 or later") }
-                    if on {
+                }
+
+                do {
+                    if case let .custom(emoji) = reaction, on {
                         // TODO: support being able to pick a skin tone
                         let search: CharacterPickerSearch
                         let supportsSkinToneVariants: Bool
@@ -972,42 +1033,44 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             await closeCharacterPickerPopover(searchField: searchField)
                             throw error
                         }
-                        return
-                    }
-                }
-
-                try await openReactionPicker(messageCell: $0)
-
-                let btn = try await { () async throws -> Accessibility.Element in
-                    if isSequoiaOrUp {
-                        return try await elements.tapbackPickerCollectionView.children()
-                            .first {
-                                // standard: "ha", "thumbsUp", etc. custom: emoji string
-                                let identifier = try? $0.identifier()
-                                return identifier == reaction.idOrEmoji
+                    } else {
+                        try await openReactionPicker(messageCell: $0)
+                        let btn = try await { () async throws -> Accessibility.Element in
+                            if isSequoiaOrUp {
+                                return try await elements.tapbackPickerCollectionView.children()
+                                    .first {
+                                        // standard: "ha", "thumbsUp", etc. custom: emoji string
+                                        let identifier = try? $0.identifier()
+                                        return identifier == reaction.idOrEmoji
+                                    }
+                                    .orThrow(ErrorMessage("Could not find \(on ? "react" : "unreact") button"))
                             }
-                            .orThrow(ErrorMessage("Could not find \(on ? "react" : "unreact") button"))
-                    }
 
-                    let idx = reaction.index!
-                    let buttons = try await elements.reactButtons
-                    guard buttons.count > idx else {
-                        throw ErrorMessage("reactButtons count=\(buttons.count)")
-                    }
+                            let idx = reaction.index!
+                            let buttons = try await elements.reactButtons
+                            guard buttons.count > idx else {
+                                throw ErrorMessage("reactButtons count=\(buttons.count)")
+                            }
 
-                    return buttons[idx]
-                }()
+                            return buttons[idx]
+                        }()
 
-                try await retry(withTimeout: 1.2, interval: 0.1) { () async throws in
-                    let isSelected = try btn.isSelected()
-                    if isSelected != on {
-                        try btn.press()
-                        log.debug("Reaction: \(Result { try btn.localizedDescription() }) \(Result { try btn.isSelected() })")
-                        guard try btn.isSelected() == on else {
-                            throw ErrorMessage("Could not react")
+                        try await retry(withTimeout: 1.2, interval: 0.1) { () async throws in
+                            let isSelected = try btn.isSelected()
+                            if isSelected != on {
+                                try btn.press()
+                                log.debug("Reaction: \(Result { try btn.localizedDescription() }) \(Result { try btn.isSelected() })")
+                                guard try btn.isSelected() == on else {
+                                    throw ErrorMessage("Could not react")
+                                }
+                            }
                         }
                     }
+                } catch {
+                    await closeTapbackPicker()
+                    throw error
                 }
+                await closeTapbackPicker()
             }
         }
     }
@@ -1156,19 +1219,40 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
      3. when less than 9 pinned threads: pin thread, #2, unpin               (reliable)
      4. threadCell.press() action hack                                       (unreliable)
      */
-    func toggleThreadRead(threadID: String, read: Bool, isAlreadyDone: (@Sendable () async throws -> Bool)? = nil) async throws {
+    @discardableResult
+    func toggleThreadRead(threadID: String, read: Bool, isAlreadyDone: (@Sendable () async throws -> Bool)? = nil) async throws -> String {
         let startTime = Date()
         defer { log.debug("toggleThreadRead took \(startTime.timeIntervalSinceNow * -1000)ms") }
 
-        try await withAutomation {
-            try await selectThread(threadID)
-            if let isAlreadyDone, try await isAlreadyDone() { return }
+        return try await withAutomation {
+            let rowVerified = try await selectThread(threadID)
+            if let isAlreadyDone, try await isAlreadyDone() { return "already-read" }
             if isVenturaOrUp {
-                if read, let threadCell = await elements.selectedThreadCell, threadCell.isInViewport {
-                    if let rowAction = try? threadCellAction(threadCell: threadCell, action: .markAsRead) { return try rowAction() }
-                    if (try? threadCellAction(threadCell: threadCell, action: .markAsUnread)) != nil { return }
+                if read {
+                    if !rowVerified {
+                        try keyPresser.commandShiftU()
+                        return "hotkey(row=mismatch)"
+                    }
+                    if let threadCell = await elements.selectedThreadCell {
+                        if threadCell.isInViewport {
+                            if let rowAction = try? threadCellAction(threadCell: threadCell, action: .markAsRead) {
+                                try rowAction()
+                                return "row-action"
+                            }
+                            if (try? threadCellAction(threadCell: threadCell, action: .markAsUnread)) != nil {
+                                return "row-already-read"
+                            }
+                            try keyPresser.commandShiftU()
+                            return "hotkey(row=no-action)"
+                        }
+                        try keyPresser.commandShiftU()
+                        return "hotkey(row=offscreen)"
+                    }
+                    try keyPresser.commandShiftU()
+                    return "hotkey(row=nil)"
                 }
-                return try keyPresser.commandShiftU()
+                try keyPresser.commandShiftU()
+                return "hotkey(mark-unread)"
             }
             let action = read ? ThreadAction.markAsRead : ThreadAction.markAsUnread
             if Defaults.isSelectedThreadCellPinned() {
@@ -1204,6 +1288,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             } else {
                 try await markAsReadWithPressHack(threadID: threadID)
             }
+            return "legacy"
         }
     }
 
@@ -1250,24 +1335,45 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         try await elements.messageBodyField.value(assign: "")
     }
 
-    private func focusMessageField(_ messageField: Accessibility.Element) async throws {
+    private enum FocusMessageFieldOutcome: CustomStringConvertible {
+        case focused
+        case compose
+        case failed(String)
+
+        var description: String {
+            switch self {
+            case .focused: "focused"
+            case .compose: "compose"
+            case let .failed(reason): "failed(\(reason))"
+            }
+        }
+    }
+
+    @discardableResult
+    private func focusMessageField(_ messageField: Accessibility.Element) async throws -> FocusMessageFieldOutcome {
+        var outcome: FocusMessageFieldOutcome = .focused
         do {
             try await retry(withTimeout: 0.8, interval: 0.1) { () async throws in
                 // this doesn't ever focus in compose thread for some reason
                 try messageField.isFocused(assign: true)
-                if await isComposeThreadSelected() { return }
+                if await isComposeThreadSelected() {
+                    outcome = .compose
+                    return
+                }
                 if try !messageField.isFocused() {
                     try messageField.press()
                 }
                 guard try messageField.isFocused() else {
                     throw ErrorMessage("Could not focus message field")
                 }
+                outcome = .focused
             }
         } catch let error as CancellationError {
             throw error
         } catch {
-            return
+            return .failed(String(describing: error))
         }
+        return outcome
     }
 
     private func messageFieldValue(_ messageField: Accessibility.Element) throws -> String {
@@ -1577,25 +1683,49 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
     func pasteFileInBodyFieldAndSend(_ messageField: Accessibility.Element, filePath: String) async throws {
         let fileURL = URL(fileURLWithPath: filePath)
+        let initialMessageField = messageField
         var messageField = messageField
         try? messageField.value(assign: "")
-        try await focusMessageField(messageField) // focus is partially redundant, hitting ⌘ V without focus works too unless another text field is focused
+        let focusOutcome = try await focusMessageField(messageField) // focus is partially redundant, hitting ⌘ V without focus works too unless another text field is focused
         let pasteboard = NSPasteboard.general
         try await pasteboard.withRestoration {
-            pasteboard.setString(fileURL.relativeString, forType: .fileURL)
-            pasteboard.setString(fileURL.lastPathComponent, forType: .string)
-            try keyPresser.commandV()
-            try await retry(withTimeout: 2, interval: 0.05) { () async throws in
-                let charCountResult = Result { try messageField.noOfChars() }
-                guard case let .success(charCount) = charCountResult else {
-                    messageField = try await elements.messageBodyField
-                    throw ErrorMessage("cannot get char count: \(charCountResult)")
+            let wroteFileURL = pasteboard.setString(fileURL.relativeString, forType: .fileURL)
+            let wroteName = pasteboard.setString(fileURL.lastPathComponent, forType: .string)
+            let pasteChangeCount = pasteboard.changeCount
+            let keyV = try keyPresser.commandV()
+            do {
+                try await retry(withTimeout: 2, interval: 0.05) { () async throws in
+                    let charCountResult = Result { try messageField.noOfChars() }
+                    guard case let .success(charCount) = charCountResult else {
+                        messageField = try await elements.messageBodyField
+                        throw ErrorMessage("cannot get char count: \(charCountResult)")
+                    }
+                    // 2 for <OBJ_REPLACEMENT_CHAR> and \n
+                    guard charCount == 2 else {
+                        messageField = try await elements.messageBodyField
+                        throw ErrorMessage("file was not pasted: \(charCountResult)")
+                    }
                 }
-                // 2 for <OBJ_REPLACEMENT_CHAR> and \n
-                guard charCount == 2 else {
-                    messageField = try await elements.messageBodyField
-                    throw ErrorMessage("file was not pasted: \(charCountResult)")
-                }
+            } catch let error where !(error is CancellationError) {
+                let afterChangeCount = pasteboard.changeCount
+                let hasExpectedURL = pasteboard.string(forType: .fileURL) == fileURL.relativeString
+                let now = Date()
+                let lastFocusAgeMs = lifecycleObserver.lastFocusedUIElementChange.read().map { Int((now.timeIntervalSince($0) * 1000).rounded()) }
+                let lastLayoutAgeMs = lifecycleObserver.lastLayoutChange.read().map { Int((now.timeIntervalSince($0) * 1000).rounded()) }
+                let responsive = !app.isTerminated && isMessagesAppResponsive
+                let axDetails = responsive
+                    ? elements.describePasteFailure(initialField: initialMessageField, currentField: messageField)
+                    : "ax=skipped"
+                let parts = [
+                    "Attachment paste failed (\(error)):",
+                    "focus=\(focusOutcome)",
+                    "keyV=\(keyV.map(String.init) ?? "nil")",
+                    "pasteboard=[wrote=\(wroteFileURL),\(wroteName) changeCount=\(pasteChangeCount)->\(afterChangeCount) expectedURL=\(hasExpectedURL)]",
+                    "app=[active=\(app.isActive) hidden=\(app.isHidden) terminated=\(app.isTerminated) responsive=\(responsive) lastFocusMs=\(lastFocusAgeMs.map(String.init) ?? "nil") lastLayoutMs=\(lastLayoutAgeMs.map(String.init) ?? "nil")]",
+                    axDetails,
+                ]
+                log.error("\(parts.joined(separator: " "))")
+                throw error
             }
             try await sendMessageInField(messageField)
         }
@@ -1901,5 +2031,11 @@ extension MessagesController {
         deinit {
             ncToken.map { NotificationCenter.default.removeObserver($0) }
         }
+    }
+}
+
+private extension String {
+    var collapsingWhitespace: String {
+        split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }

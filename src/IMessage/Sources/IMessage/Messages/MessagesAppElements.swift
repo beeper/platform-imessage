@@ -198,6 +198,22 @@ final class MessagesAppElements {
         }
     }
 
+    static func isMessageCell(_ cell: Accessibility.Element, showing content: MessageCellContent) -> Bool {
+        guard let description = try? cell.localizedDescription() else { return false }
+        let isFromMe = LocalizedStrings.ownMessageSenders.contains { description.hasPrefix("\($0), ") }
+        return isFromMe == content.isFromMe && "\(description), ".contains(", \(content.text), ")
+    }
+
+    static func messageCell(showing content: MessageCellContent, in transcriptView: Accessibility.Element) throws -> Accessibility.Element {
+        let matches = try transcriptView.children().filter {
+            isMessageCell($0, showing: content) && ((try? isMessageContainerCell($0)) ?? false)
+        }
+        guard matches.count == 1 else {
+            throw ErrorMessage("Found \(matches.count) message cells showing the target message instead of one")
+        }
+        return try matches[0].children[0]
+    }
+
     static func firstSelectedMessageCell(in transcriptView: Accessibility.Element) throws -> Accessibility.Element? {
         // selectedChildren wont work here
         // transcriptView.children().first { (try? $0.selectedChildren[0]) != nil }?.children[0]
@@ -699,6 +715,69 @@ final class MessagesAppElements {
 
     func describeCharacterPickerFailure() -> String {
         characterPickerPopoverLocator.describeForFailure()
+    }
+
+    private func pasteMenuItem() -> Accessibility.Element? {
+        guard let menuBar = try? app.attribute(Accessibility.Names.AttributeName<Accessibility.Element>(kAXMenuBarAttribute))(),
+              let barItems = try? menuBar.children(),
+              let editBarItem = barItems.first(where: { (try? $0.identifier()) == "com.apple.menu.edit" }),
+              let menus = try? editBarItem.children()
+        else { return nil }
+        for menu in menus {
+            if let item = (try? menu.children())?.first(where: { (try? $0.identifier()) == "paste:" }) {
+                return item
+            }
+        }
+        return nil
+    }
+
+    func describePasteFailure(initialField: Accessibility.Element, currentField: Accessibility.Element) -> String {
+        let fieldFocused = (try? initialField.isFocused()).map(String.init) ?? "?"
+        let fieldRole = "\((try? initialField.role()) ?? "?")/\((try? initialField.subrole()) ?? "?")"
+        let fieldSameAfterRefresh = initialField == currentField
+        let focused: String
+        if let element = try? app.focusedElement() {
+            let parentRole = (try? element.parent()).flatMap { try? $0.role() } ?? "?"
+            let role = (try? element.role()) ?? "?"
+            let subrole = (try? element.subrole()) ?? "?"
+            let roleDescription = (try? element.roleDescription()) ?? "?"
+            let frame = (try? element.frame()).map { "\($0)" } ?? "?"
+            focused = "\(role)/\(subrole) \"\(roleDescription)\" parent=\(parentRole) frame=\(frame) sameAsInitial=\(element == initialField) sameAsCurrent=\(element == currentField)"
+        } else {
+            focused = "none"
+        }
+        let pasteMenu: String
+        if let item = pasteMenuItem() {
+            let enabled = (try? item.isEnabled()).map(String.init) ?? "?"
+            let cmdChar = (try? item.attribute(Accessibility.Names.AttributeName<String>(kAXMenuItemCmdCharAttribute))()) ?? "?"
+            let cmdMods = (try? item.attribute(Accessibility.Names.AttributeName<Int>(kAXMenuItemCmdModifiersAttribute))()).map(String.init) ?? "?"
+            pasteMenu = "enabled=\(enabled) cmd=\(cmdChar)/\(cmdMods)"
+        } else {
+            pasteMenu = "missing"
+        }
+        let window = currentMainWindow
+        let hasSheet = window?.firstChild(withRole: \.sheet) != nil
+        let hasTapback = (try? window?.children().first(where: {
+            let (subrole, role) = (try? $0.fetchOptional(\.subrole, \.role)) ?? (nil, nil)
+            return subrole == "iOSContentGroup" && role == NSAccessibility.Role.group.rawValue
+        })?.children().first?.children().contains {
+            let id = try? $0.identifier()
+            return id == "TapbackPickerCollectionView" || id == "Sticker"
+        }) ?? false
+        let windows = ((try? Window.listDescriptions(.all, excludeDesktopElements: true)) ?? [])
+            .filter { $0.owner == runningApp.processIdentifier }
+            .map { window -> String in
+                let b = window.bounds
+                return "\(window.window.raw) layer=\(window.layer) \(Int(b.width))x\(Int(b.height))@\(Int(b.minX)),\(Int(b.minY)) onscreen=\(window.isOnscreen.map { "\($0)" } ?? "?") alpha=\(window.alpha)"
+            }
+        return [
+            "field=[role=\(fieldRole) focused=\(fieldFocused) sameAfterRefresh=\(fieldSameAfterRefresh)]",
+            "focused=\(focused)",
+            "pasteMenu=[\(pasteMenu)]",
+            "sheet=\(hasSheet)",
+            "tapback=\(hasTapback)",
+            "windows=[\(windows.joined(separator: ", "))]",
+        ].joined(separator: " ")
     }
 
     func twoPersonSkinToneResult(for emoji: Character) -> Accessibility.Element? {
