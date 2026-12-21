@@ -1,4 +1,5 @@
 import Collections
+import CryptoKit
 import Foundation
 import IMDatabase
 import IMessageCore
@@ -13,6 +14,7 @@ private let pendingChatJoinTimeout: TimeInterval = 10
 private let pendingMessageHydrationTimeout: TimeInterval = 2 * 60
 let pendingSendStatusTimeout: TimeInterval = 24 * 60 * 60
 private let maxPendingSendStatusCandidates = 500
+private let maxPendingMessageHydrationCandidates = 500
 // How soon to re-tick when resolution work is outstanding and the database is
 // otherwise idle. New-message chat joins normally settle within a second, so we
 // poll them tightly; previews and attachments can take longer, so we reuse the
@@ -192,6 +194,7 @@ extension EventWatcher {
 
         newMessageRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
         messageHydrationRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
+        linkPreviewCommitsAwaitingSend.removeAll(keepingCapacity: true)
         sendStatusRowStatesAwaitingSendCommit.removeAll(keepingCapacity: true)
 
         let queryResult = try db.messages(since: updatesCursor)
@@ -225,6 +228,17 @@ extension EventWatcher {
         for rowID in messageHydrationRowIDsAwaitingSendCommit {
             pendingMessageHydrationCandidates.removeValue(forKey: rowID)
         }
+        for (rowID, action) in linkPreviewCommitsAwaitingSend {
+            switch action {
+            case let .keep(mappedFingerprint, emittedPreviewDigest):
+                pendingMessageHydrationCandidates[rowID]?.mappedFingerprint = mappedFingerprint
+                pendingMessageHydrationCandidates[rowID]?.emittedPreviewDigest = emittedPreviewDigest
+            case .convertToAttachmentLoad:
+                pendingMessageHydrationCandidates[rowID]?.kind = .attachmentLoad
+                pendingMessageHydrationCandidates[rowID]?.mappedFingerprint = nil
+                pendingMessageHydrationCandidates[rowID]?.emittedPreviewDigest = nil
+            }
+        }
         for (rowID, state) in sendStatusRowStatesAwaitingSendCommit {
             if state.isFinished {
                 pendingSendStatusCandidates.removeValue(forKey: rowID)
@@ -235,6 +249,7 @@ extension EventWatcher {
         }
         newMessageRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
         messageHydrationRowIDsAwaitingSendCommit.removeAll(keepingCapacity: true)
+        linkPreviewCommitsAwaitingSend.removeAll(keepingCapacity: true)
         sendStatusRowStatesAwaitingSendCommit.removeAll(keepingCapacity: true)
         schedulePendingWakeIfNeeded()
     }
@@ -288,13 +303,27 @@ extension EventWatcher {
         // cold path (the >=5s hydration wake), so we just re-fetch+remap here
         // rather than thread a precomputed cache through the call graph.
         let payloadRows = try PlatformAPI.messagePayloadRows(db: db, messageRows: messageRows, threadID: "")
-        let mappedMessagesByRowID = try PlatformAPI.mapAndHashMessagesByRowID(
+        let attachmentRowsByMessageRowID = Dictionary(grouping: payloadRows.attachmentRows, by: \.msgRowID)
+        var initialLinkPreviewFingerprints: [Int: SHA256.Digest] = [:]
+        for change in changes where change.isNew {
+            guard let row = messageRowsByRowID[change.rowID],
+                  row.balloonBundleID == BalloonBundleKind.url.rawValue,
+                  initialLinkPreviewFingerprints[row.rowID] == nil else {
+                continue
+            }
+            initialLinkPreviewFingerprints[row.rowID] = Self.hydrationFingerprint(
+                row: row,
+                attachmentRows: attachmentRowsByMessageRowID[row.rowID] ?? []
+            )
+        }
+        let mappedByRowID = try PlatformAPI.mapAndHashMessagesWithHydrationByRowID(
             messageRows: messageRows,
             attachmentRows: payloadRows.attachmentRows,
             reactionRows: payloadRows.reactionRows,
             currentUserID: currentUserID,
             accountID: accountID
         )
+        let mappedMessagesByRowID = mappedByRowID.mapValues(\.messages)
 
         let context = try Self.messageUpdateEventContext(
             changes: changes,
@@ -306,10 +335,9 @@ extension EventWatcher {
         trackPendingMessageHydrationCandidates(
             changes: changes,
             messageRowsByRowID: messageRowsByRowID,
-            mappedMessagesByRowID: context.mappedMessagesByRowID,
-            transferringAttachmentMessageRowIDs: Set(payloadRows.attachmentRows.compactMap { row in
-                row.transferStateValue?.isTransferring == true ? row.msgRowID : nil
-            })
+            mappedByRowID: mappedByRowID,
+            attachmentRowsByMessageRowID: attachmentRowsByMessageRowID,
+            initialLinkPreviewFingerprints: initialLinkPreviewFingerprints
         )
         trackPendingSendStatusCandidates(changes: changes, messageRowsByRowID: messageRowsByRowID)
         return context.events
@@ -449,8 +477,9 @@ extension EventWatcher {
         }
 
         let rowIDs = Array(pendingMessageHydrationCandidates.keys)
-        let messageRows = try db.mappedMessageRows(rowIDs: rowIDs)
-        let messageRowsByRowID = Dictionary(messageRows.map { ($0.rowID, $0) }, uniquingKeysWith: { first, _ in first })
+        let fetchedMessageRows = try db.mappedMessageRows(rowIDs: rowIDs)
+        let messageRowsByRowID = Dictionary(fetchedMessageRows.map { ($0.rowID, $0) }, uniquingKeysWith: { first, _ in first })
+        let messageRows = Array(messageRowsByRowID.values)
 
         // Candidates whose row has vanished produce no event and have no fallible
         // work left, so drop them now regardless of what the payload pass finds.
@@ -465,25 +494,47 @@ extension EventWatcher {
         // attachment finished graduate to the payload pass; terminally-failed (or
         // attachment-less) rows are dropped now since they'll never resolve;
         // still-transferring rows stay pending.
-        let attachmentLoadMessageRowIDs = messageRows.compactMap { row in
-            pendingMessageHydrationCandidates[row.rowID]?.kind == .attachmentLoad ? row.rowID : nil
+        let payloadLandedMessageRowIDs = messageRows.compactMap { row -> Int? in
+            switch pendingMessageHydrationCandidates[row.rowID]?.kind {
+            case .attachmentLoad: return row.rowID
+            case .linkPreview: return row.payloadData?.isEmpty == false ? row.rowID : nil
+            case nil: return nil
+            }
         }
-        let transferStates = try attachmentTransferStates(forMessageRowIDs: attachmentLoadMessageRowIDs)
+        let attachmentRowsByMessageRowID = try attachmentRows(forMessageRowIDs: payloadLandedMessageRowIDs)
 
         var hydratableRows: [MappedMessageRow] = []
+        var fingerprints: [Int: SHA256.Digest] = [:]
         for row in messageRows {
-            switch pendingMessageHydrationCandidates[row.rowID]?.kind {
+            let candidate = pendingMessageHydrationCandidates[row.rowID]
+            switch candidate?.kind {
             case .linkPreview:
-                if row.payloadData?.isEmpty == false {
+                guard row.payloadData?.isEmpty == false else { break }
+                let fingerprint = Self.hydrationFingerprint(
+                    row: row,
+                    attachmentRows: attachmentRowsByMessageRowID[row.rowID] ?? []
+                )
+                if fingerprint != candidate?.mappedFingerprint {
+                    fingerprints[row.rowID] = fingerprint
                     hydratableRows.append(row)
                 }
             case .attachmentLoad:
-                let states = transferStates[row.rowID] ?? []
+                let rows = attachmentRowsByMessageRowID[row.rowID] ?? []
+                let states = rows.compactMap(\.transferStateValue)
                 if states.isEmpty || states.contains(where: \.isTerminalFailure) {
                     pendingMessageHydrationCandidates.removeValue(forKey: row.rowID)
-                } else if row.balloonBundleID == BalloonBundleKind.url.rawValue
-                    ? !states.contains(where: \.isTransferring)
-                    : states.allSatisfy({ $0 == .finished }) {
+                } else if row.balloonBundleID == BalloonBundleKind.url.rawValue {
+                    let regularStates = rows
+                        .filter { !Self.isPluginPayloadAttachmentRow($0) }
+                        .compactMap(\.transferStateValue)
+                    let payloadStates = rows
+                        .filter { Self.isPluginPayloadAttachmentRow($0) }
+                        .compactMap(\.transferStateValue)
+                    if regularStates.allSatisfy({ $0 == .finished })
+                        && !payloadStates.contains(where: \.isTransferring) {
+                        hydratableRows.append(row)
+                    }
+                } else if states.allSatisfy({ $0 == .finished }) {
                     hydratableRows.append(row)
                 }
             case nil:
@@ -495,7 +546,7 @@ extension EventWatcher {
         }
 
         let payloadRows = try PlatformAPI.messagePayloadRows(db: db, messageRows: hydratableRows, threadID: "")
-        let mappedMessagesByRowID = try PlatformAPI.mapAndHashMessagesByRowID(
+        let mappedByRowID = try PlatformAPI.mapAndHashMessagesWithHydrationByRowID(
             messageRows: hydratableRows,
             attachmentRows: payloadRows.attachmentRows,
             reactionRows: payloadRows.reactionRows,
@@ -509,11 +560,47 @@ extension EventWatcher {
                 continue
             }
 
-            // Attachments were already confirmed finished by the transfer_state
-            // gate; a link preview needs a second look because a populated
-            // `payload_data` doesn't guarantee a preview actually surfaced.
-            if candidate.kind == .linkPreview,
-               !Self.mappedMessagesContainPreview(mappedMessagesByRowID[row.rowID] ?? []) {
+            if candidate.kind == .linkPreview {
+                let mapped = mappedByRowID[row.rowID]
+                let mappedMessages = mapped?.messages ?? []
+                let awaitsRichLinkAttachments = mapped?.awaitsRichLinkAttachments ?? false
+                let containsPreview = Self.mappedMessagesContainPreview(mappedMessages)
+                let digest = Self.previewDigest(for: mappedMessages)
+                let fingerprint = fingerprints[row.rowID]
+
+                if !containsPreview || digest == candidate.emittedPreviewDigest {
+                    if containsPreview && !awaitsRichLinkAttachments {
+                        if Self.mappedMessagesContainLoadingAttachments(mappedMessages) {
+                            pendingMessageHydrationCandidates[row.rowID]?.kind = .attachmentLoad
+                            pendingMessageHydrationCandidates[row.rowID]?.mappedFingerprint = nil
+                            pendingMessageHydrationCandidates[row.rowID]?.emittedPreviewDigest = nil
+                        } else {
+                            pendingMessageHydrationCandidates.removeValue(forKey: row.rowID)
+                        }
+                    } else {
+                        pendingMessageHydrationCandidates[row.rowID]?.mappedFingerprint = fingerprint
+                    }
+                    continue
+                }
+
+                changes.append(UpdatedMessageChange(
+                    rowID: row.rowID,
+                    chatGUID: row.threadID ?? candidate.chatGUID,
+                    isNew: false,
+                    wasRead: false,
+                    wasEdited: false,
+                    isHydrationUpdate: true
+                ))
+                if let fingerprint, awaitsRichLinkAttachments {
+                    linkPreviewCommitsAwaitingSend[row.rowID] = .keep(
+                        mappedFingerprint: fingerprint,
+                        emittedPreviewDigest: digest
+                    )
+                } else if Self.mappedMessagesContainLoadingAttachments(mappedMessages) {
+                    linkPreviewCommitsAwaitingSend[row.rowID] = .convertToAttachmentLoad
+                } else {
+                    messageHydrationRowIDsAwaitingSendCommit.append(row.rowID)
+                }
                 continue
             }
 
@@ -577,11 +664,79 @@ extension EventWatcher {
         return changes
     }
 
-    private func attachmentTransferStates(forMessageRowIDs messageRowIDs: [Int]) throws -> [Int: [Attachment.IMFileTransferState]] {
+    private func attachmentRows(forMessageRowIDs messageRowIDs: [Int]) throws -> [Int: [MappedAttachmentRow]] {
         guard !messageRowIDs.isEmpty else { return [:] }
-        let attachmentRows = try db.mappedAttachmentRows(messageRowIDs: messageRowIDs)
-        return Dictionary(grouping: attachmentRows, by: \.msgRowID)
-            .mapValues { $0.compactMap(\.transferStateValue) }
+        return Dictionary(grouping: try db.mappedAttachmentRows(messageRowIDs: messageRowIDs), by: \.msgRowID)
+    }
+
+    private static func isPluginPayloadAttachmentRow(_ row: MappedAttachmentRow) -> Bool {
+        let name = row.transferName?.isEmpty == false ? row.transferName : row.filename
+        return name?.lowercased().hasSuffix(".pluginpayloadattachment") == true
+    }
+
+    private static func hydrationFingerprint(row: MappedMessageRow, attachmentRows: [MappedAttachmentRow]) -> SHA256.Digest {
+        var hasher = SHA256()
+        let payload = row.payloadData ?? Data()
+        hasher.update(data: Data("\(payload.count):".utf8))
+        hasher.update(data: payload)
+        for attachment in attachmentRows.sorted(by: { ($0.attachmentID ?? "") < ($1.attachmentID ?? "") }) {
+            guard let attachmentID = attachment.attachmentID else { continue }
+            let hasFilename = attachment.filename?.isEmpty == false
+            let isAvailable = attachment.transferStateValue == .finished
+                && (attachment.filename.map { FileManager.default.fileExists(atPath: replaceTilde($0)) } ?? false)
+            let isFailed = attachment.transferStateValue?.isTerminalFailure == true
+            hasher.update(data: Data("\(attachmentID):\(hasFilename):\(isAvailable):\(isFailed);".utf8))
+        }
+        return hasher.finalize()
+    }
+
+    private static func previewDigest(for messages: [PlatformSDK.Message]) -> SHA256.Digest {
+        var hasher = SHA256()
+        func feed(_ value: String?) {
+            if let value {
+                hasher.update(data: Data("\(value.utf8.count):".utf8))
+                hasher.update(data: Data(value.utf8))
+            } else {
+                hasher.update(data: Data("nil;".utf8))
+            }
+        }
+        func feedAttachment(_ attachment: PlatformSDK.Attachment) {
+            feed(attachment.id)
+            feed(attachment.srcURL)
+            feed(attachment.loading.map(String.init))
+            feed(attachment.size.map { "\($0.width)x\($0.height)" })
+        }
+        for message in messages {
+            feed(message.id)
+            feed(message.iframeURL)
+            hasher.update(data: Data("L".utf8))
+            for link in message.links ?? [] {
+                feed(link.url)
+                feed(link.favicon)
+                feed(link.img)
+                feed(link.imgSize.map { "\($0.width)x\($0.height)" })
+                feed(link.title)
+                feed(link.summary)
+            }
+            hasher.update(data: Data("T".utf8))
+            for tweet in message.tweets ?? [] {
+                feed(tweet.id)
+                feed(tweet.user.imgURL)
+                feed(tweet.user.name)
+                feed(tweet.user.username)
+                feed(tweet.text)
+                feed(tweet.url)
+                for attachment in tweet.attachments ?? [] {
+                    feedAttachment(attachment)
+                }
+            }
+            hasher.update(data: Data("A".utf8))
+            for attachment in message.attachments ?? [] {
+                feedAttachment(attachment)
+            }
+            hasher.update(data: Data("|".utf8))
+        }
+        return hasher.finalize()
     }
 
     private func expirePendingMessageHydrationCandidates() {
@@ -599,9 +754,12 @@ extension EventWatcher {
     // the row and emit a follow-up `isHydrationUpdate` once it lands. Two kinds:
     //
     //  - Link preview: Messages writes the row, then populates `payload_data`
-    //    with the rich preview a moment later. Tracked for OUTGOING URL rows only
-    //    (`isFromMe == 1`, URL balloon) — incoming messages arrive with the
-    //    sender's preview already embedded. Resolved when a preview surfaces.
+    //    with the rich preview a moment later. Outgoing rows get it once the
+    //    local fetch finishes; incoming rows can arrive as a placeholder (or with
+    //    no payload) and get the sender's follow-up payload a few seconds later.
+    //    Tracked for URL balloon rows in both directions. Re-mapped only when the
+    //    payload or its attachments change, and resolved once every payload
+    //    attachment the preview references is on disk.
     //  - Attachment load: an attachment row starts at a transferring state and
     //    flips to `finished` once the file lands. Tracked for ANY direction
     //    (incoming downloads and outgoing uploads alike) whenever a mapped
@@ -614,18 +772,15 @@ extension EventWatcher {
     //    flips `balloon_bundle_id`/`transfer_state` without bumping those columns,
     //    or the watcher restarts between insert and hydration, the follow-up is
     //    missed.
-    //  - A link-preview candidate is dropped on the first surfaced preview, so a
-    //    richer preview that adds attachments after the link metadata is missed
-    //    unless an earlier emitted state already carried those attachments as
-    //    `loading`.
     //  - A terminally-failed attachment is dropped silently: we stop polling but
     //    don't emit a corrective event, so the last-sent `loading` state sticks in
     //    the consumer (tracked separately — surface a failed attachment state).
     private func trackPendingMessageHydrationCandidates(
         changes: [UpdatedMessageChange],
         messageRowsByRowID: [Int: MappedMessageRow],
-        mappedMessagesByRowID: [Int: [PlatformSDK.Message]],
-        transferringAttachmentMessageRowIDs: Set<Int>
+        mappedByRowID: [Int: PlatformAPI.MappedRowMessages],
+        attachmentRowsByMessageRowID: [Int: [MappedAttachmentRow]],
+        initialLinkPreviewFingerprints: [Int: SHA256.Digest]
     ) {
         let now = Date()
         let rowsAwaitingSend = Set(messageHydrationRowIDsAwaitingSendCommit)
@@ -634,20 +789,26 @@ extension EventWatcher {
                 continue
             }
 
-            let mappedMessages = mappedMessagesByRowID[row.rowID] ?? []
+            let mapped = mappedByRowID[row.rowID]
+            let mappedMessages = mapped?.messages ?? []
+            let awaitsRichLinkAttachments = mapped?.awaitsRichLinkAttachments ?? false
+            let attachmentRows = attachmentRowsByMessageRowID[row.rowID] ?? []
             if change.isNew,
-               row.isFromMe == 1,
                row.balloonBundleID == BalloonBundleKind.url.rawValue,
-               !Self.mappedMessagesContainPreview(mappedMessages) {
+               !Self.mappedMessagesContainPreview(mappedMessages) || awaitsRichLinkAttachments {
                 rememberPendingMessageHydrationCandidate(
                     row: row,
                     chatGUID: change.chatGUID,
                     firstSeen: now,
-                    kind: .linkPreview
+                    kind: .linkPreview,
+                    mappedFingerprint: initialLinkPreviewFingerprints[row.rowID]
+                        ?? Self.hydrationFingerprint(row: row, attachmentRows: attachmentRows),
+                    emittedPreviewDigest: Self.previewDigest(for: mappedMessages)
                 )
             } else if Self.mappedMessagesContainLoadingAttachments(mappedMessages)
-                || (row.balloonBundleID == BalloonBundleKind.url.rawValue
-                    && transferringAttachmentMessageRowIDs.contains(row.rowID)) {
+                || (!change.isNew
+                    && row.balloonBundleID == BalloonBundleKind.url.rawValue
+                    && attachmentRows.contains { $0.transferStateValue?.isTransferring == true }) {
                 rememberPendingMessageHydrationCandidate(
                     row: row,
                     chatGUID: change.chatGUID,
@@ -708,15 +869,26 @@ extension EventWatcher {
         row: MappedMessageRow,
         chatGUID: String,
         firstSeen: Date,
-        kind: PendingMessageHydrationKind
+        kind: PendingMessageHydrationKind,
+        mappedFingerprint: SHA256.Digest? = nil,
+        emittedPreviewDigest: SHA256.Digest? = nil
     ) {
         guard pendingMessageHydrationCandidates[row.rowID] == nil else {
             return
         }
+        if kind == .linkPreview {
+            let linkPreviewCount = pendingMessageHydrationCandidates.values.filter { $0.kind == .linkPreview }.count
+            if linkPreviewCount >= maxPendingMessageHydrationCandidates,
+               let oldestLinkPreviewID = pendingMessageHydrationCandidates.first(where: { $0.value.kind == .linkPreview })?.key {
+                pendingMessageHydrationCandidates.removeValue(forKey: oldestLinkPreviewID)
+            }
+        }
         pendingMessageHydrationCandidates[row.rowID] = PendingMessageHydrationCandidate(
             firstSeen: firstSeen,
             chatGUID: row.threadID ?? chatGUID,
-            kind: kind
+            kind: kind,
+            mappedFingerprint: mappedFingerprint,
+            emittedPreviewDigest: emittedPreviewDigest
         )
     }
 
