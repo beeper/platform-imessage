@@ -1325,24 +1325,45 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         try await elements.messageBodyField.value(assign: "")
     }
 
-    private func focusMessageField(_ messageField: Accessibility.Element) async throws {
+    private enum FocusMessageFieldOutcome: CustomStringConvertible {
+        case focused
+        case compose
+        case failed(String)
+
+        var description: String {
+            switch self {
+            case .focused: "focused"
+            case .compose: "compose"
+            case let .failed(reason): "failed(\(reason))"
+            }
+        }
+    }
+
+    @discardableResult
+    private func focusMessageField(_ messageField: Accessibility.Element) async throws -> FocusMessageFieldOutcome {
+        var outcome: FocusMessageFieldOutcome = .focused
         do {
             try await retry(withTimeout: 0.8, interval: 0.1) { () async throws in
                 // this doesn't ever focus in compose thread for some reason
                 try messageField.isFocused(assign: true)
-                if await isComposeThreadSelected() { return }
+                if await isComposeThreadSelected() {
+                    outcome = .compose
+                    return
+                }
                 if try !messageField.isFocused() {
                     try messageField.press()
                 }
                 guard try messageField.isFocused() else {
                     throw ErrorMessage("Could not focus message field")
                 }
+                outcome = .focused
             }
         } catch let error as CancellationError {
             throw error
         } catch {
-            return
+            return .failed(String(describing: error))
         }
+        return outcome
     }
 
     private func messageFieldValue(_ messageField: Accessibility.Element) throws -> String {
@@ -1609,25 +1630,49 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
     func pasteFileInBodyFieldAndSend(_ messageField: Accessibility.Element, filePath: String) async throws {
         let fileURL = URL(fileURLWithPath: filePath)
+        let initialMessageField = messageField
         var messageField = messageField
         try? messageField.value(assign: "")
-        try await focusMessageField(messageField) // focus is partially redundant, hitting ⌘ V without focus works too unless another text field is focused
+        let focusOutcome = try await focusMessageField(messageField) // focus is partially redundant, hitting ⌘ V without focus works too unless another text field is focused
         let pasteboard = NSPasteboard.general
         try await pasteboard.withRestoration {
-            pasteboard.setString(fileURL.relativeString, forType: .fileURL)
-            pasteboard.setString(fileURL.lastPathComponent, forType: .string)
-            try keyPresser.commandV()
-            try await retry(withTimeout: 2, interval: 0.05) { () async throws in
-                let charCountResult = Result { try messageField.noOfChars() }
-                guard case let .success(charCount) = charCountResult else {
-                    messageField = try await elements.messageBodyField
-                    throw ErrorMessage("cannot get char count: \(charCountResult)")
+            let wroteFileURL = pasteboard.setString(fileURL.relativeString, forType: .fileURL)
+            let wroteName = pasteboard.setString(fileURL.lastPathComponent, forType: .string)
+            let pasteChangeCount = pasteboard.changeCount
+            let keyV = try keyPresser.commandV()
+            do {
+                try await retry(withTimeout: 2, interval: 0.05) { () async throws in
+                    let charCountResult = Result { try messageField.noOfChars() }
+                    guard case let .success(charCount) = charCountResult else {
+                        messageField = try await elements.messageBodyField
+                        throw ErrorMessage("cannot get char count: \(charCountResult)")
+                    }
+                    // 2 for <OBJ_REPLACEMENT_CHAR> and \n
+                    guard charCount == 2 else {
+                        messageField = try await elements.messageBodyField
+                        throw ErrorMessage("file was not pasted: \(charCountResult)")
+                    }
                 }
-                // 2 for <OBJ_REPLACEMENT_CHAR> and \n
-                guard charCount == 2 else {
-                    messageField = try await elements.messageBodyField
-                    throw ErrorMessage("file was not pasted: \(charCountResult)")
-                }
+            } catch let error where !(error is CancellationError) {
+                let afterChangeCount = pasteboard.changeCount
+                let hasExpectedURL = pasteboard.string(forType: .fileURL) == fileURL.relativeString
+                let now = Date()
+                let lastFocusAgeMs = lifecycleObserver.lastFocusedUIElementChange.read().map { Int((now.timeIntervalSince($0) * 1000).rounded()) }
+                let lastLayoutAgeMs = lifecycleObserver.lastLayoutChange.read().map { Int((now.timeIntervalSince($0) * 1000).rounded()) }
+                let responsive = !app.isTerminated && isMessagesAppResponsive
+                let axDetails = responsive
+                    ? elements.describePasteFailure(initialField: initialMessageField, currentField: messageField)
+                    : "ax=skipped"
+                let parts = [
+                    "Attachment paste failed (\(error)):",
+                    "focus=\(focusOutcome)",
+                    "keyV=\(keyV.map(String.init) ?? "nil")",
+                    "pasteboard=[wrote=\(wroteFileURL),\(wroteName) changeCount=\(pasteChangeCount)->\(afterChangeCount) expectedURL=\(hasExpectedURL)]",
+                    "app=[active=\(app.isActive) hidden=\(app.isHidden) terminated=\(app.isTerminated) responsive=\(responsive) lastFocusMs=\(lastFocusAgeMs.map(String.init) ?? "nil") lastLayoutMs=\(lastLayoutAgeMs.map(String.init) ?? "nil")]",
+                    axDetails,
+                ]
+                log.error("\(parts.joined(separator: " "))")
+                throw error
             }
             try await sendMessageInField(messageField)
         }
