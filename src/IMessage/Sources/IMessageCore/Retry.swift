@@ -7,10 +7,9 @@ import Foundation
 /// - Parameters:
 ///   - timeout:
 ///     The maximum amount of time that should be spent retrying. This includes
-///     any time spent sleeping. This value is only consulted after each
-///     cycle of calling the throwing function, invoking `onError` if
-///     necessary, and sleeping; therefore, the actual elapsed real time spent
-///     in this function may exceed the duration specified by this parameter.
+///     any time spent sleeping. Remaining time is checked before sleeping and
+///     each sleep is capped to the remaining budget so a final attempt runs at
+///     the deadline without sleeping past it.
 ///
 ///   - interval:
 ///     How long to sleep between failed attempts, in seconds. The sleep occurs
@@ -48,8 +47,12 @@ public func retry<T>(
                 Log.errors.error("retry onError errored \(error)")
             }
         }
-        interval.map(Thread.sleep(forTimeInterval:))
-    } while -start.timeIntervalSinceNow < timeout
+        let remaining = timeout + start.timeIntervalSinceNow
+        guard remaining > 0 else { break }
+        if let interval {
+            Thread.sleep(forTimeInterval: max(0, min(interval, remaining)))
+        }
+    } while true
     return try res.get()
 }
 
@@ -80,10 +83,12 @@ public func retry<T>(
                 Log.errors.error("retry onError errored \(error)")
             }
         }
+        let remaining = timeout + start.timeIntervalSinceNow
+        guard remaining > 0 else { break }
         if let interval {
-            try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            try await Task.sleep(nanoseconds: UInt64(max(0, min(interval, remaining)) * 1_000_000_000))
         }
-    } while -start.timeIntervalSinceNow < timeout
+    } while true
     return try res.get()
 }
 

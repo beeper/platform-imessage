@@ -17,21 +17,24 @@ private struct CharacterPickerPopover {
     let ownerPID: pid_t
 
     func detachedPopover() throws -> Accessibility.Element? {
-        if let popover = try windowCandidates().lazy.compactMap(popover(forWindow:)).first {
-            return popover
-        }
-        guard let popover = focusedPopover() else { return nil }
-        log.notice("characterPickerPopover matched through the focused search field")
-        return popover
+        try windowCandidates().lazy.compactMap(popover(forWindow:)).first
     }
 
-    private func focusedPopover() -> Accessibility.Element? {
+    func focusedSearchField() -> Accessibility.Element? {
+        focusedSearchFieldAndPopover()?.searchField
+    }
+
+    func focusedPopover() -> Accessibility.Element? {
+        focusedSearchFieldAndPopover()?.popover
+    }
+
+    private func focusedSearchFieldAndPopover() -> (searchField: Accessibility.Element, popover: Accessibility.Element)? {
         guard let focused = try? app.focusedElement(),
               Self.isSearchTextField(focused),
               let popover = try? focused.parent(),
               Self.isPopover(popover)
         else { return nil }
-        return popover
+        return (focused, popover)
     }
 
     func describeForFailure() -> String {
@@ -659,16 +662,26 @@ final class MessagesAppElements {
         }
     }
 
+    private func unfocusedCharacterPickerPopover() async throws -> Accessibility.Element? {
+        if !isTahoeOrUp {
+            let window = try await mainWindow
+            if let attachedPopover = window.recursiveChildren().lazy.first(where: CharacterPickerPopover.isPopover) {
+                return attachedPopover
+            }
+        }
+
+        return try characterPickerPopoverLocator.detachedPopover()
+    }
+
     /// CharacterPalette's popover is detached from Messages' AX tree on macOS Tahoe+.
     var characterPickerPopover: Accessibility.Element {
         get async throws {
             try await find("characterPickerPopover") {
-                let window = try await mainWindow
-                if let attachedPopover = window.recursiveChildren().lazy.first(where: CharacterPickerPopover.isPopover) {
-                    return attachedPopover
+                if let focusedPopover = characterPickerPopoverLocator.focusedPopover() {
+                    return focusedPopover
                 }
 
-                return try characterPickerPopoverLocator.detachedPopover()
+                return try await unfocusedCharacterPickerPopover()
             }
         }
     }
@@ -677,7 +690,13 @@ final class MessagesAppElements {
     var characterPickerSearchField: Accessibility.Element {
         get async throws {
             try await find("characterPickerSearchField") {
-                let popover = try await characterPickerPopover
+                if let focusedSearchField = characterPickerPopoverLocator.focusedSearchField() {
+                    return focusedSearchField
+                }
+
+                let popover = try await find("characterPickerPopover") {
+                    try await unfocusedCharacterPickerPopover()
+                }
                 return characterPickerPopoverLocator.searchField(in: popover)
             }
         }
