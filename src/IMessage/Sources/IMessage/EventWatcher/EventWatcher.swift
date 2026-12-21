@@ -23,8 +23,14 @@ enum PendingMessageHydrationKind {
 struct PendingMessageHydrationCandidate {
     let firstSeen: Date
     let chatGUID: String
-    let kind: PendingMessageHydrationKind
+    var kind: PendingMessageHydrationKind
     var mappedFingerprint: SHA256.Digest?
+    var emittedPreviewDigest: SHA256.Digest?
+}
+
+enum PendingLinkPreviewCommitAction {
+    case keep(mappedFingerprint: SHA256.Digest, emittedPreviewDigest: SHA256.Digest)
+    case convertToAttachmentLoad
 }
 
 struct PendingSendStatusCandidate {
@@ -58,7 +64,7 @@ final class EventWatcher {
     /// recovery path. Repopulated from scratch on every tick.
     var newMessageRowIDsAwaitingSendCommit: [Int] = []
     var messageHydrationRowIDsAwaitingSendCommit: [Int] = []
-    var linkPreviewFingerprintsAwaitingSendCommit: [Int: SHA256.Digest] = [:]
+    var linkPreviewCommitsAwaitingSend: [Int: PendingLinkPreviewCommitAction] = [:]
     var sendStatusRowStatesAwaitingSendCommit: [Int: PendingSendStatusRowState] = [:]
     /// One-shot timer that re-triggers a tick while pending resolution work
     /// remains, so it isn't stranded when the database otherwise goes quiet.

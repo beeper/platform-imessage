@@ -23,14 +23,19 @@ extension Mapper {
     func payloadProps(
         from payloadData: Any,
         messageAttachments: [PlatformSDK.Attachment],
-        bundleKind: BalloonBundleKind?
+        bundleKind: BalloonBundleKind?,
+        awaitsRichLinkAttachments: inout Bool
     ) -> MessagePatch {
         guard let bundleKind else {
             return MessagePatch()
         }
         switch bundleKind {
         case .url:
-            return urlBalloonProps(from: payloadData, messageAttachments: messageAttachments)
+            return urlBalloonProps(
+                from: payloadData,
+                messageAttachments: messageAttachments,
+                awaitsAttachments: &awaitsRichLinkAttachments
+            )
         case .applePay:
             return applePayProps(from: payloadData)
         case .findMy:
@@ -46,16 +51,38 @@ extension Mapper {
         }
     }
 
-    func urlBalloonProps(from payloadData: Any, messageAttachments: [PlatformSDK.Attachment]) -> MessagePatch {
+    func urlBalloonProps(
+        from payloadData: Any,
+        messageAttachments: [PlatformSDK.Attachment],
+        awaitsAttachments: inout Bool
+    ) -> MessagePatch {
         guard let payload = payloadData as? JSONObject,
               let richLinkMetadata = payload.dictionary("richLinkMetadata") else {
             return MessagePatch()
         }
         let payloadAttachments = pluginPayloadAttachments(from: messageAttachments)
+        let failedAttachmentIDs = Set(attachmentRows.compactMap {
+            $0.transferStateValue?.isTerminalFailure == true ? $0.attachmentID : nil
+        })
+        func awaitsPayloadAttachment(at index: Int?) -> Bool {
+            guard let index else {
+                return false
+            }
+            if let attachment = payloadAttachments[safe: index],
+               failedAttachmentIDs.contains(attachment.id) {
+                return false
+            }
+            return availablePayloadAttachment(payloadAttachments, at: index) == nil
+        }
+
         let attachments = richLinkAttachments(richLinkMetadata: richLinkMetadata, payloadAttachments: payloadAttachments)
         let parsedURL = relativeURL(richLinkMetadata["URL"])
         let originalURL = relativeURL(richLinkMetadata["originalURL"])
         let linkURL = originalURL ?? parsedURL
+        let imageIndex = richLinkMetadata.dictionary("image")?.int("richLinkImageAttachmentSubstituteIndex")
+        let iconIndex = richLinkMetadata.dictionary("icon")?.int("richLinkImageAttachmentSubstituteIndex")
+        let alternateIndices = (richLinkMetadata.dictionary("alternateImages")?.array("NS.objects") ?? [])
+            .compactMap { ($0 as? JSONObject)?.int("richLinkImageAttachmentSubstituteIndex") }
 
         if let tweetProps = tweetProps(
             richLinkMetadata: richLinkMetadata,
@@ -64,21 +91,35 @@ extension Mapper {
             linkURL: linkURL,
             originalURL: originalURL
         ) {
+            awaitsAttachments = awaitsPayloadAttachment(at: imageIndex)
+                || alternateIndices.contains(where: awaitsPayloadAttachment)
             return tweetProps
         }
 
         let iframeURL = relativeURL(richLinkMetadata.dictionary("video")?.dictionary("youTubeURL"))?
             .replacingOccurrences(of: "autoplay=1", with: "")
-        let imageIndex = richLinkMetadata.dictionary("image")?.int("richLinkImageAttachmentSubstituteIndex")
         let imageAttachment = iframeURL == nil
             ? availablePayloadAttachment(payloadAttachments, at: imageIndex)
             : nil
         guard let linkURL else {
             return MessagePatch()
         }
+        let isTweetAwaitingIcon = (isXHost(linkURL) || (originalURL.map(isXHost) ?? false))
+            && originalURL.flatMap(parseTweetURL) != nil
+            && awaitsPayloadAttachment(at: iconIndex)
+        if iframeURL != nil {
+            awaitsAttachments = awaitsPayloadAttachment(at: iconIndex)
+        } else {
+            let awaitsImage = awaitsPayloadAttachment(at: imageIndex)
+            let awaitsIcon = imageAttachment?.srcURL == nil && !awaitsImage && awaitsPayloadAttachment(at: iconIndex)
+            awaitsAttachments = isTweetAwaitingIcon
+                || awaitsImage
+                || awaitsIcon
+                || alternateIndices.contains(where: awaitsPayloadAttachment)
+        }
         var favicon: String?
         if imageAttachment?.srcURL == nil,
-           let iconIndex = richLinkMetadata.dictionary("icon")?.int("richLinkImageAttachmentSubstituteIndex"),
+           let iconIndex,
            let icon = availablePayloadAttachment(payloadAttachments, at: iconIndex) {
             favicon = icon.srcURL
         }
@@ -195,19 +236,6 @@ extension Mapper {
         return normalizeFoundationObject(plist) as? JSONObject ?? [:]
     }
 
-    func richLinkAwaitsPayloadAttachments() -> Bool {
-        guard let payload = payloadData() as? JSONObject,
-              let richLinkMetadata = payload.dictionary("richLinkMetadata") else {
-            return false
-        }
-        let payloadAttachments = pluginPayloadAttachments(from: attachmentRows.compactMap { attachment(from: $0) })
-        let images = [richLinkMetadata.dictionary("image"), richLinkMetadata.dictionary("icon")]
-            + (richLinkMetadata.dictionary("alternateImages")?.array("NS.objects") ?? []).map { $0 as? JSONObject }
-        return images
-            .compactMap { $0?.int("richLinkImageAttachmentSubstituteIndex") }
-            .contains { availablePayloadAttachment(payloadAttachments, at: $0) == nil }
-    }
-
     private func availablePayloadAttachment(_ payloadAttachments: [PlatformSDK.Attachment], at index: Int?) -> PlatformSDK.Attachment? {
         guard let index,
               let attachment = payloadAttachments[safe: index],
@@ -221,8 +249,7 @@ extension Mapper {
 
     private func pluginPayloadAttachments(from attachments: [PlatformSDK.Attachment]) -> [PlatformSDK.Attachment] {
         attachments.filter {
-            ($0.srcURL != nil)
-                && ($0.fileName?.lowercased().hasSuffix(".pluginpayloadattachment") == true)
+            $0.fileName?.lowercased().hasSuffix(".pluginpayloadattachment") == true
         }
     }
 
@@ -255,7 +282,7 @@ extension Mapper {
               let originalURL,
               let parsedTweet = parseTweetURL(originalURL),
               let iconIndex = richLinkMetadata.dictionary("icon")?.int("richLinkImageAttachmentSubstituteIndex"),
-              let imgURL = payloadAttachments[safe: iconIndex]?.srcURL else {
+              let imgURL = availablePayloadAttachment(payloadAttachments, at: iconIndex)?.srcURL else {
             return nil
         }
         let imageIndex = richLinkMetadata.dictionary("image")?.int("richLinkImageAttachmentSubstituteIndex")
