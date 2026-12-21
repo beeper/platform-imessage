@@ -794,9 +794,9 @@ public final class PlatformAPI {
                         reactionsOnly: true
                     )
                 } catch {
-                    if on {
+                    if !(error is CancellationError) {
                         try? await self.withMessagesController { controller in
-                            await controller.closeCharacterPickerPopoverIfOpen()
+                            await controller.closeReactionPickersIfOpen()
                         }
                     }
                     throw error

@@ -701,18 +701,6 @@ final class MessagesAppElements {
         }
     }
 
-    var hasOpenReactionOverlay: Bool {
-        get async {
-            guard let firstChild = try? await iOSContentGroupFirstChild,
-                  let children = try? firstChild.children()
-            else { return false }
-            return children.contains {
-                let id = try? $0.identifier()
-                return id == "TapbackPickerCollectionView" || id == "Sticker"
-            }
-        }
-    }
-
     func describeCharacterPickerFailure() -> String {
         characterPickerPopoverLocator.describeForFailure()
     }

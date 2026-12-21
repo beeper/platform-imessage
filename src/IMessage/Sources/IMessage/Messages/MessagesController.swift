@@ -763,6 +763,51 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
     }
 
+    private func isCharacterPickerPopoverOpen(popover: Accessibility.Element?) -> Bool {
+        elements.focusedCharacterPickerSearchField != nil || (try? popover?.role()) != nil
+    }
+
+    private func closeCharacterPickerPopover(searchField: Accessibility.Element) async {
+        let popover = try? searchField.parent()
+        for _ in 0..<2 {
+            guard !Task.isCancelled, isCharacterPickerPopoverOpen(popover: popover) else { return }
+            if ((try? searchField.value()) as? String)?.isEmpty == false {
+                try? searchField.value(assign: "")
+                try? await Task.sleep(forTimeInterval: 0.05)
+            }
+            try? keyPresser.escape()
+            do {
+                try await retry(withTimeout: 0.5, interval: 0.05) { () async throws in
+                    if isCharacterPickerPopoverOpen(popover: popover) {
+                        throw ErrorMessage("emoji picker still open")
+                    }
+                }
+                return
+            } catch is CancellationError {
+                return
+            } catch {}
+        }
+    }
+
+    private func closeReactionPickers(searchField: Accessibility.Element? = nil) async {
+        if let openSearchField = searchField ?? elements.focusedCharacterPickerSearchField {
+            await closeCharacterPickerPopover(searchField: openSearchField)
+        }
+        await closeTapbackPicker()
+    }
+
+    func closeReactionPickersIfOpen() async {
+        try? await withAutomation {
+            if let searchField = await elements.openCharacterPickerSearchField {
+                log.notice("Closing lingering emoji picker popover")
+                await closeReactionPickers(searchField: searchField)
+            } else if await isTapbackPickerOpen() {
+                log.notice("Closing lingering tapback picker overlay")
+                await closeTapbackPicker()
+            }
+        }
+    }
+
     private func openCustomEmojiReactionPicker(messageCell: Accessibility.Element) async throws {
         if let action = try customMessageAction(messageCell: messageCell, named: LocalizedStrings.addEmojiTapback) {
             try action()
@@ -883,10 +928,10 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
         if let searchField = elements.focusedCharacterPickerSearchField {
             log.notice("Closing lingering emoji picker popover before selecting message cell")
-            await closeCharacterPickerPopover(searchField: searchField)
-        } else if await elements.hasOpenReactionOverlay {
+            await closeReactionPickers(searchField: searchField)
+        } else if await isTapbackPickerOpen() {
             log.notice("Closing lingering tapback picker overlay before selecting message cell")
-            await closeTapbackOverlayIfOpen()
+            await closeTapbackPicker()
         }
 
         func currentMessageCell() async throws -> (cell: Accessibility.Element?, transcript: Accessibility.Element) {
@@ -982,6 +1027,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     guard isSequoiaOrUp else { throw ErrorMessage("Custom emoji reactions are only supported on macOS 15 or later") }
                 }
 
+                var openedSearchField: Accessibility.Element?
                 do {
                     if case let .custom(emoji) = reaction, on {
                         // TODO: support being able to pick a skin tone
@@ -1003,35 +1049,33 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             log.error("Emoji picker not found: \(elements.describeCharacterPickerFailure())")
                             throw error
                         }
+                        openedSearchField = searchField
+                        try searchField.value(assign: search.query)
                         do {
-                            try searchField.value(assign: search.query)
-                            do {
-                                _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
-                                    try await elements.characterPickerSearchResult(search)
-                                }
-                            } catch {
-                                throw ReactionSearchError(emoji: emoji, underlying: error)
+                            _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
+                                try await elements.characterPickerSearchResult(search)
                             }
-                            // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
-                            try keyPresser.downArrow()
-                            // 6 columns in the character picker matrix
-                            let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: 6)
-                            // navigate to the emoji
-                            for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
-                            for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
-                            try await Task.sleep(forTimeInterval: 0.1) // wait for selection
-                            try keyPresser.return() // select
-                            if supportsSkinToneVariants {
-                                try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
-                                if let twoPersonResult = elements.twoPersonSkinToneResult(for: emoji) {
-                                    try twoPersonResult.press()
-                                } else {
-                                    try keyPresser.return() // always select default skin tone
-                                }
-                            }
-                        } catch {
-                            await closeCharacterPickerPopover(searchField: searchField)
+                        } catch let error as CancellationError {
                             throw error
+                        } catch {
+                            throw ReactionSearchError(emoji: emoji, underlying: error)
+                        }
+                        // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
+                        try keyPresser.downArrow()
+                        // 6 columns in the character picker matrix
+                        let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: 6)
+                        // navigate to the emoji
+                        for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
+                        for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
+                        try await Task.sleep(forTimeInterval: 0.1) // wait for selection
+                        try keyPresser.return() // select
+                        if supportsSkinToneVariants {
+                            try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
+                            if let twoPersonResult = elements.twoPersonSkinToneResult(for: emoji) {
+                                try twoPersonResult.press()
+                            } else {
+                                try keyPresser.return() // always select default skin tone
+                            }
                         }
                     } else {
                         try await openReactionPicker(messageCell: $0)
@@ -1067,7 +1111,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                         }
                     }
                 } catch {
-                    await closeTapbackPicker()
+                    await closeReactionPickers(searchField: openedSearchField)
                     throw error
                 }
                 await closeTapbackPicker()
@@ -1479,49 +1523,6 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             }
         }
         try await Task.sleep(forTimeInterval: 0.4) // wait for animation still
-    }
-
-    @discardableResult
-    private func closeCharacterPickerPopover(searchField: Accessibility.Element) async -> Bool {
-        let popover = try? searchField.parent()
-        for _ in 0..<2 {
-            if ((try? searchField.value()) as? String)?.isEmpty == false {
-                try? searchField.value(assign: "")
-                try? await Task.sleep(forTimeInterval: 0.05)
-            }
-            try? keyPresser.escape()
-            let deadline = Date().addingTimeInterval(0.5)
-            repeat {
-                guard (try? await Task.sleep(forTimeInterval: 0.05)) != nil else { return false }
-                if elements.focusedCharacterPickerSearchField == nil, (try? popover?.role()) == nil {
-                    await closeTapbackOverlayIfOpen()
-                    return true
-                }
-            } while Date() < deadline
-        }
-        return false
-    }
-
-    private func closeTapbackOverlayIfOpen() async {
-        guard await elements.hasOpenReactionOverlay else { return }
-        try? keyPresser.escape()
-        let deadline = Date().addingTimeInterval(1.0)
-        repeat {
-            guard (try? await Task.sleep(forTimeInterval: 0.05)) != nil else { return }
-            if await !elements.hasOpenReactionOverlay { return }
-        } while Date() < deadline
-    }
-
-    func closeCharacterPickerPopoverIfOpen() async {
-        try? await withAutomation {
-            if let searchField = await elements.openCharacterPickerSearchField {
-                log.notice("Closing lingering emoji picker popover")
-                await closeCharacterPickerPopover(searchField: searchField)
-            } else if await elements.hasOpenReactionOverlay {
-                log.notice("Closing lingering tapback picker overlay")
-                await closeTapbackOverlayIfOpen()
-            }
-        }
     }
 
     private func waitUntilReplyTranscriptVisible() async throws {
