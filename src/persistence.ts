@@ -16,6 +16,7 @@ export interface ThreadArchivalState {
    */
   archivedAt: AppleDate
   unsentMessageIDs?: MessageID[]
+  raisedFromArchivedAt?: AppleDate
 }
 
 export interface PersistedThreadProps {

@@ -72,7 +72,7 @@ export default class AppleiMessage implements PlatformAPI {
 
   private archiveRequests = new Map<ThreadID, number>()
 
-  private archivesAfterSendsResumed?: Promise<void>
+  private nextArchiveRequestID = 0
 
   private eventWatchingStarted = false
 
@@ -177,7 +177,6 @@ export default class AppleiMessage implements PlatformAPI {
     this.persistence = await makeJSONPersistence(path.join(userDataDirPath, 'platform-imessage.json'))
     this.swiftPlatformAPI ??= new imessage.PlatformAPI(this.accountID)
     this.archiveRequests.clear()
-    this.archivesAfterSendsResumed = undefined
   }
 
   // eslint-disable-next-line class-methods-use-this
@@ -282,21 +281,13 @@ export default class AppleiMessage implements PlatformAPI {
   getThreads = async (folderName: ThreadFolderName, pagination?: PaginationArg, excludeArchived?: boolean): Promise<PaginatedWithCursors<Thread>> => {
     texts.log(`imsg/getThreads: requested folder ${folderName}, pagination: ${JSON.stringify(pagination)}`)
     if (texts.isLoggingEnabled) console.time('imsg getThreads')
-    this.archivesAfterSendsResumed ??= this.reconcilePendingArchives().catch(error => {
-      texts.error('imsg: resuming archives that waited for unsent messages failed:', error)
-      this.archivesAfterSendsResumed = undefined
-    })
-    await this.archivesAfterSendsResumed
     let page = await this.getThreadsPage(folderName, pagination)
     if (folderName === 'normal' && !pagination?.cursor) {
-      const neededWatcherStartup = !this.eventWatchingStarted
       await this.startEventWatchingAfterInitialThreads()
-      if (neededWatcherStartup && this.hasPendingArchiveWaits()) {
-        await this.reconcilePendingArchives().catch(error => {
-          texts.error('imsg: re-checking archives after watcher startup failed:', error)
-        })
-        page = { ...page, items: page.items.map(thread => this.applyPersistedThreadState(thread)) }
-      }
+      await this.reconcilePendingArchives().catch(error => {
+        texts.error('imsg: resuming archives that waited for unsent messages failed:', error)
+      })
+      page = { ...page, items: page.items.map(thread => this.applyPersistedThreadState(thread)) }
     }
     const listed = (threads: Thread[]) => (excludeArchived ? threads.filter(thread => !isArchived(thread as BeeperThread)) : threads)
     const items = listed(page.items)
@@ -544,24 +535,18 @@ export default class AppleiMessage implements PlatformAPI {
     this.onEvent?.([event])
   }
 
-  private syncArchive(hashedThreadID: ThreadID, archivedUpTo: Date | undefined, unsentMessageIDs: MessageID[] = []) {
+  private syncArchive(hashedThreadID: ThreadID, archivedUpTo: Date | undefined) {
     if (archivedUpTo) {
       const newArchivalOrder = archivedUpTo.getTime()
       const persistedArchivedAt = makeAppleDate(archivedUpTo)
-      texts.log(`imsg/archive/${hashedThreadID}: setting isArchivedUpToOrder=${newArchivalOrder} ("${persistedArchivedAt}", ${unsentMessageIDs.length} unsent)`)
-      this.persistence?.setThreadProp(hashedThreadID, 'archive', unsentMessageIDs.length
-        ? { archivedAt: persistedArchivedAt, unsentMessageIDs }
-        : { archivedAt: persistedArchivedAt })
+      texts.log(`imsg/archive/${hashedThreadID}: setting isArchivedUpToOrder=${newArchivalOrder} ("${persistedArchivedAt}")`)
+      this.persistence?.setThreadProp(hashedThreadID, 'archive', { archivedAt: persistedArchivedAt })
       this.emitArchiveSync(hashedThreadID, newArchivalOrder)
     } else {
       texts.log(`imsg/archive/${hashedThreadID}: unarchiving`)
       this.persistence?.deleteThreadProp(hashedThreadID, 'archive')
       this.emitArchiveSync(hashedThreadID, null)
     }
-  }
-
-  private hasPendingArchiveWaits() {
-    return (this.persistence?.threadIDs() ?? []).some(threadID => Boolean(this.persistence?.getThreadProp(threadID, 'archive')?.unsentMessageIDs?.length))
   }
 
   private settlePersistedArchive(
@@ -571,7 +556,22 @@ export default class AppleiMessage implements PlatformAPI {
     deletedIDs: Set<MessageID> = new Set(),
   ): { emitOrder?: number | null } {
     const archivedAtMs = appleDateToMillisSinceEpoch(archive.archivedAt)
-    if (!archive.unsentMessageIDs?.length || archivedAtMs == null) return {}
+    if (archivedAtMs == null) return {}
+    const raisedFromMs = archive.raisedFromArchivedAt ? appleDateToMillisSinceEpoch(archive.raisedFromArchivedAt) : undefined
+
+    if (!archive.unsentMessageIDs?.length) {
+      if (raisedFromMs == null) return {}
+      const incoming = entries.filter(entry => entry.isSender === false && 'sortKey' in entry && isUnreadCountingMessage(entry))
+      if (incoming.some(entry => Number(entry.sortKey) > raisedFromMs && Number(entry.sortKey) <= archivedAtMs)) {
+        texts.log(`imsg/archive/${hashedThreadID}: delayed reply landed inside raised archive window, restoring isArchivedUpToOrder=${raisedFromMs}`)
+        this.persistence?.setThreadProp(hashedThreadID, 'archive', { archivedAt: archive.raisedFromArchivedAt! })
+        return { emitOrder: raisedFromMs }
+      }
+      if (incoming.some(entry => Number(entry.sortKey) > archivedAtMs)) {
+        this.persistence?.setThreadProp(hashedThreadID, 'archive', { archivedAt: archive.archivedAt })
+      }
+      return {}
+    }
 
     const unsentSet = new Set(archive.unsentMessageIDs)
     if (entries.some(entry => entry.id && unsentSet.has(entry.id) && entry.isErrored === true)) {
@@ -580,7 +580,14 @@ export default class AppleiMessage implements PlatformAPI {
       return { emitOrder: null }
     }
 
-    if (entries.some(entry => entry.id && !unsentSet.has(entry.id) && 'sortKey' in entry && isUnreadCountingMessage(entry) && Number(entry.sortKey) > archivedAtMs)) {
+    const nonTrackedFloor = raisedFromMs ?? archivedAtMs
+    const nonTrackedNewer = entries.filter(entry => entry.id && !unsentSet.has(entry.id) && 'sortKey' in entry && isUnreadCountingMessage(entry) && Number(entry.sortKey) > nonTrackedFloor)
+    if (nonTrackedNewer.length) {
+      if (raisedFromMs != null && nonTrackedNewer.some(entry => entry.isSender === false && Number(entry.sortKey) <= archivedAtMs)) {
+        texts.log(`imsg/archive/${hashedThreadID}: delayed reply landed inside raised archive window, restoring isArchivedUpToOrder=${raisedFromMs}`)
+        this.persistence?.setThreadProp(hashedThreadID, 'archive', { archivedAt: archive.raisedFromArchivedAt! })
+        return { emitOrder: raisedFromMs }
+      }
       this.persistence?.setThreadProp(hashedThreadID, 'archive', { archivedAt: archive.archivedAt })
       return {}
     }
@@ -601,10 +608,16 @@ export default class AppleiMessage implements PlatformAPI {
     const remaining = archive.unsentMessageIDs.filter(id => !settledIDs.has(id))
     if (maxSortKey > archivedAtMs || remaining.length !== archive.unsentMessageIDs.length) {
       const nextArchivedAt = makeAppleDate(new Date(maxSortKey))
+      const raisedFromArchivedAt = maxSortKey > archivedAtMs
+        ? (archive.raisedFromArchivedAt ?? archive.archivedAt)
+        : archive.raisedFromArchivedAt
       texts.log(`imsg/archive/${hashedThreadID}: updating isArchivedUpToOrder=${maxSortKey} ("${nextArchivedAt}", ${remaining.length} unsent)`)
-      this.persistence?.setThreadProp(hashedThreadID, 'archive', remaining.length
-        ? { archivedAt: nextArchivedAt, unsentMessageIDs: remaining }
-        : { archivedAt: nextArchivedAt })
+      const nextArchive: ThreadArchivalState = {
+        archivedAt: nextArchivedAt,
+        ...(remaining.length ? { unsentMessageIDs: remaining } : {}),
+        ...(raisedFromArchivedAt ? { raisedFromArchivedAt } : {}),
+      }
+      this.persistence?.setThreadProp(hashedThreadID, 'archive', nextArchive)
       if (maxSortKey > archivedAtMs) return { emitOrder: maxSortKey }
     }
     return {}
@@ -617,7 +630,8 @@ export default class AppleiMessage implements PlatformAPI {
     for (const event of events) {
       if (event.type !== ServerEventType.STATE_SYNC || event.objectName !== 'message') continue
       const { threadID } = event.objectIDs
-      if (!threadID || !this.persistence.getThreadProp(threadID, 'archive')?.unsentMessageIDs?.length) continue
+      const archive = threadID ? this.persistence.getThreadProp(threadID, 'archive') : undefined
+      if (!threadID || (!archive?.unsentMessageIDs?.length && !archive?.raisedFromArchivedAt)) continue
       if (event.mutationType === 'delete') {
         const deleted = deletedByThread.get(threadID) ?? new Set<MessageID>()
         for (const id of event.entries) deleted.add(id)
@@ -637,7 +651,7 @@ export default class AppleiMessage implements PlatformAPI {
     const threadUpdates: ServerEvent[] = []
     for (const [threadID, entries] of entriesByThread) {
       const archive = this.persistence.getThreadProp(threadID, 'archive')
-      if (!archive?.unsentMessageIDs?.length) continue
+      if (!archive?.unsentMessageIDs?.length && !archive?.raisedFromArchivedAt) continue
       const { emitOrder } = this.settlePersistedArchive(threadID, archive, entries, deletedByThread.get(threadID))
       if (emitOrder !== undefined) threadUpdates.push(archiveCutoffEvent(threadID, emitOrder))
     }
@@ -680,29 +694,26 @@ export default class AppleiMessage implements PlatformAPI {
     if (!pendingThreadIDs.length) return
     await Promise.all(pendingThreadIDs.map(async hashedThreadID => {
       if (this.archiveRequests.has(hashedThreadID)) return
-      const archive = persistence.getThreadProp(hashedThreadID, 'archive')
-      if (!archive?.unsentMessageIDs?.length || !archive.archivedAt) return
       const isCurrent = () => this.persistence === persistence && !this.archiveRequests.has(hashedThreadID)
       try {
         await this.reconcilePendingArchive(hashedThreadID, isCurrent)
       } catch (error) {
-        texts.error(`imsg/archive/${hashedThreadID}: resuming the archive failed, dropping its unsent messages:`, error)
-        if (isCurrent() && persistence.getThreadProp(hashedThreadID, 'archive') === archive) {
-          persistence.setThreadProp(hashedThreadID, 'archive', { archivedAt: archive.archivedAt })
-        }
+        texts.error(`imsg/archive/${hashedThreadID}: resuming the archive failed, will retry on next event or load:`, error)
       }
     }))
   }
 
   archiveThread = async (hashedThreadID: string, archived: boolean) => {
     const { persistence } = this
-    const archiveRequest = (this.archiveRequests.get(hashedThreadID) ?? 0) + 1
+    const archiveRequest = ++this.nextArchiveRequestID
     this.archiveRequests.set(hashedThreadID, archiveRequest)
     const isCurrent = () => this.persistence === persistence && this.archiveRequests.get(hashedThreadID) === archiveRequest
 
     try {
       if (archived) {
+        const archiveRequestedAt = new Date()
         const pendingWrites = this.pendingThreadWrites.get(hashedThreadID)
+        const waitedForWrites = Boolean(pendingWrites?.size)
         if (pendingWrites?.size) {
           texts.log(`imsg/archive/${hashedThreadID}: waiting for ${pendingWrites.size} pending send(s) or reaction(s)`)
           const writes = [...pendingWrites]
@@ -734,14 +745,19 @@ export default class AppleiMessage implements PlatformAPI {
           return
         }
 
-        let unsentMessages: Message[] = []
+        let latestMessages: Message[] = []
         try {
-          unsentMessages = (await this.getMessages(hashedThreadID)).items.filter(isSendPending)
+          latestMessages = (await this.getMessages(hashedThreadID)).items
         } catch (error) {
           texts.error(`imsg/archive/${hashedThreadID}: checking unsent messages before archiving failed, archiving now:`, error)
         }
         if (!isCurrent()) {
           texts.log(`imsg/archive/${hashedThreadID}: a newer archive or unarchive came in while this one waited, skipping`)
+          return
+        }
+
+        if (waitedForWrites && latestMessages.some(message => message.isSender === false && isUnreadCountingMessage(message) && Number(message.sortKey) > archiveRequestedAt.getTime())) {
+          this.syncArchive(hashedThreadID, archiveRequestedAt)
           return
         }
 
@@ -752,11 +768,11 @@ export default class AppleiMessage implements PlatformAPI {
         // observe those deletions, so `now` is the only value guaranteed to cover
         // anything still cached.
         const now = new Date()
-        if (!unsentMessages.length) {
+        const unsentMessageIDs = latestMessages.filter(isSendPending).map(message => message.id)
+        if (!unsentMessageIDs.length) {
           this.syncArchive(hashedThreadID, now)
           return
         }
-        const unsentMessageIDs = unsentMessages.map(message => message.id)
         const persistedArchivedAt = makeAppleDate(now)
         texts.log(`imsg/archive/${hashedThreadID}: setting isArchivedUpToOrder=${now.getTime()} ("${persistedArchivedAt}", ${unsentMessageIDs.length} unsent)`)
         this.persistence?.setThreadProp(hashedThreadID, 'archive', {
