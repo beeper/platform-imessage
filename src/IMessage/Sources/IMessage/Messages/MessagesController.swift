@@ -61,9 +61,37 @@ struct MessageCell: Codable {
     var content: MessageCellContent? = nil
 }
 
-struct MessageCellContent: Codable {
-    let text: String
+struct MessageCellMatcher: Codable, Equatable, CustomStringConvertible {
+    enum Kind: String, Codable, Equatable {
+        case text
+        case url
+        case attachment
+        case other
+    }
+
+    let kind: Kind
+    let text: String?
+    let linkHost: String?
     let isFromMe: Bool
+
+    var description: String {
+        "\(kind.rawValue)(me=\(isFromMe),t=\(text?.count ?? -1),host=\(linkHost != nil))"
+    }
+}
+
+struct MessageCellNeighbor: Codable, Equatable {
+    let offset: Int
+    let matcher: MessageCellMatcher
+}
+
+struct MessageCellContent: Codable, Equatable, CustomStringConvertible {
+    let target: MessageCellMatcher
+    let neighbors: [MessageCellNeighbor]
+    let hasDuplicateTargetNearby: Bool
+
+    var description: String {
+        "target=\(target) dup=\(hasDuplicateTargetNearby) neighbors=\(neighbors.count)"
+    }
 }
 
 // used for outgoing communicate from observed AX events to `RunLoopConveyor`
@@ -963,11 +991,16 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     noMessageCell = false
                     let (selected, transcript) = try await currentMessageCell()
                     var cell = selected
-                    if let content = messageCell.content, !(selected.map { MessagesAppElements.isMessageCell($0, showing: content) } ?? false) {
-                        guard selected != cellBeforeOpening || Date() >= acceptsCellBeforeOpeningAt else {
-                            throw ErrorMessage("message cell is still the one from before opening the message")
+                    if let content = messageCell.content {
+                        let selectedMatches = content.target.kind == .text
+                            && !content.hasDuplicateTargetNearby
+                            && (selected.map { MessagesAppElements.isMessageCell($0, matching: content.target) } ?? false)
+                        if !selectedMatches {
+                            if let cellBeforeOpening, selected == cellBeforeOpening, Date() < acceptsCellBeforeOpeningAt {
+                                throw ErrorMessage("message cell is still the one from before opening the message")
+                            }
+                            cell = try MessagesAppElements.messageCell(showing: content, in: transcript)
                         }
-                        cell = try MessagesAppElements.messageCell(showing: content, in: transcript)
                     }
                     guard let cell else {
                         noMessageCell = true
@@ -980,6 +1013,11 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     return (cell, transcript)
                 }
             } catch {
+                if !(error is CancellationError), !Task.isCancelled,
+                   let content = messageCell.content, !messageCell.overlay,
+                   let transcript = try? await elements.transcriptView {
+                    log.error("messageCell mismatch: \(MessagesAppElements.describeMessageCellMismatch(content: content, in: transcript))")
+                }
                 if messageCell.overlay, noMessageCell, let transcript = try? await elements.replyTranscriptView {
                     let names = MessagesAppElements.customActionNames(in: transcript)
                     log.error("no reply transcript cell has an action starting with \"\(LocalizedStrings.react)\", first cells' actions: \(String(describing: names))")
