@@ -142,6 +142,7 @@ public extension IMDatabase {
             filters.append("COALESCE(m.schedule_type, 0) = 0")
         }
 
+        let boundOp = direction == .newestFirst ? "<=" : ">="
         let op = direction == .newestFirst ? "<" : ">"
         let kw = direction.sqlKeyword
         let statement = try cachedStatement(forEscapedSQL: """
@@ -151,7 +152,8 @@ public extension IMDatabase {
         CROSS JOIN message m ON m.ROWID = cmj.message_id
         WHERE c.guid = ?
           AND \(filters.joined(separator: " AND "))
-          AND (cmj.message_date \(op) ? OR (cmj.message_date = ? AND cmj.message_id \(op) ?))
+          AND cmj.message_date \(boundOp) ?
+          AND (cmj.message_date \(op) ? OR cmj.message_id \(op) ?)
         ORDER BY cmj.message_date \(kw), cmj.message_id \(kw)
         LIMIT ?
         """).reset()
