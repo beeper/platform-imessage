@@ -9,6 +9,12 @@ public enum BalloonBundleKind: String, Sendable {
     case polls = "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.messages.Polls"
     case youtube = "com.apple.messages.MSMessageExtensionBalloonPlugin:EQHXZ8M8AV:com.google.ios.youtube.MessagesExtension"
 
+    public static let extensionPrefix = "com.apple.messages.MSMessageExtensionBalloonPlugin:"
+
+    public static func isExtensionBalloon(_ bundleID: String?) -> Bool {
+        bundleID?.hasPrefix(extensionPrefix) == true
+    }
+
     public init?(_ bundleID: String?) {
         guard let bundleID else {
             self = .url

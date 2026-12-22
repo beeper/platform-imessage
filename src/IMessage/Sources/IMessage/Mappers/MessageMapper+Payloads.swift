@@ -44,9 +44,7 @@ extension Mapper {
             return gamePigeonProps(from: payloadData)
         case .polls:
             return pollProps(from: payloadData)
-        case .youtube:
-            return youTubeProps(from: payloadData)
-        case .digitalTouch, .handwriting, .businessExtension:
+        case .youtube, .digitalTouch, .handwriting, .businessExtension:
             return MessagePatch()
         }
     }
@@ -174,20 +172,126 @@ extension Mapper {
         return MessagePatch(textHeading: heading)
     }
 
-    func youTubeProps(from payloadData: Any) -> MessagePatch {
-        guard let unwrapped = unwrapDictionary(payloadData) else {
-            return MessagePatch()
+    func extensionCardMessage(
+        partialMessage: MessageDraft,
+        payloadData: Any?,
+        bundleKind: BalloonBundleKind?,
+        attachments: [PlatformSDK.Attachment],
+        awaitsAttachments: inout Bool
+    ) -> MessageDraft? {
+        guard let bundleID = messageRow.balloonBundleID,
+              BalloonBundleKind.isExtensionBalloon(bundleID),
+              bundleKind == nil || bundleKind == .youtube,
+              messageRow.associatedMessageType == 0 || messageRow.associatedMessageType == 2,
+              let payloadData,
+              let payload = unwrapDictionary(payloadData) else {
+            return nil
         }
-        guard let url = relativeURL(unwrapped["URL"]) else {
-            return MessagePatch(attachments: [])
+
+        let appName = unsupportedBalloonAppName(bundleID: bundleID, payloadData: payloadData)
+        let userInfo = payload["userInfo"].flatMap(unwrapDictionary)
+        let caption = userInfo?.string("caption")?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let subcaption = userInfo?.string("subcaption")?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let ldtext = payload.string("ldtext")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty
+            .flatMap { $0.contains("$(") ? nil : $0 }
+
+        if let webURL = extensionWebURL(from: payload["URL"]) {
+            let imageAttachment = firstAvailableExtensionImageAttachment(
+                from: attachments,
+                awaitsAttachments: &awaitsAttachments
+            )
+            let title = caption ?? ldtext ?? appName ?? URL(string: webURL)?.host
+            let summary = subcaption.flatMap { $0 == title ? nil : $0 }
+            let link = PlatformSDK.MessageLink(
+                url: webURL,
+                img: imageAttachment?.srcURL,
+                imgSize: imageAttachment?.size,
+                title: title,
+                summary: summary
+            )
+            var message = partialMessage
+            message.textHeading = appName == title ? nil : appName
+            message.attachments = attachments.filter { $0.type != .img }
+            message.links = [link]
+            return message
         }
-        return MessagePatch(
-            attachments: [],
-            links: [PlatformSDK.MessageLink(
-                url: url,
-                title: unwrapped["ldtext"].map { "\($0)" }.flatMap { $0.isEmpty ? nil : $0 }
-            )]
+
+        guard !attachments.isEmpty else {
+            return nil
+        }
+
+        let lines = extensionCardLines(caption: caption, subcaption: subcaption, ldtext: ldtext)
+        guard appName != nil || !lines.isEmpty else {
+            return nil
+        }
+
+        var message = partialMessage
+        message.textHeading = lines.count == 1 && lines[0] == appName ? nil : appName
+        message.text = lines.isEmpty ? nil : lines.joined(separator: "\n")
+        message.attachments = attachments
+        return message
+    }
+
+    private func extensionWebURL(from value: Any?) -> String? {
+        guard let raw = relativeURL(value)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let lowered = raw.lowercased()
+        let candidate: String
+        if lowered.hasPrefix("http://") || lowered.hasPrefix("https://") {
+            candidate = raw
+        } else if (lowered.hasPrefix("http%3a") || lowered.hasPrefix("https%3a")),
+                  let decoded = raw.removingPercentEncoding {
+            candidate = decoded
+        } else {
+            return nil
+        }
+        guard let parsed = URL(string: candidate),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return parsed.absoluteString
+    }
+
+    private func firstAvailableExtensionImageAttachment(
+        from attachments: [PlatformSDK.Attachment],
+        awaitsAttachments: inout Bool
+    ) -> PlatformSDK.Attachment? {
+        let rowsByID = Dictionary(
+            attachmentRows.compactMap { row in row.attachmentID.map { ($0, row) } },
+            uniquingKeysWith: { first, _ in first }
         )
+        var awaiting = false
+        for attachment in attachments where attachment.type == .img {
+            let row = rowsByID[attachment.id]
+            let isOnDisk = row?.filePath.map { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) } ?? false
+            if attachment.loading != true, isOnDisk {
+                return attachment
+            }
+            if let state = row?.transferStateValue, !state.isTerminalFailure, state != .finished {
+                awaiting = true
+            }
+        }
+        awaitsAttachments = awaiting
+        return nil
+    }
+
+    private func extensionCardLines(caption: String?, subcaption: String?, ldtext: String?) -> [String] {
+        let primary = caption ?? ldtext
+        var lines: [String] = []
+        if let primary {
+            lines.append(primary)
+        }
+        if let subcaption, subcaption != primary {
+            lines.append(subcaption)
+        }
+        return lines
     }
 
     func findMyProps(from payloadData: Any) -> MessagePatch {

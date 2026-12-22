@@ -794,8 +794,8 @@ extension EventWatcher {
             let awaitsRichLinkAttachments = mapped?.awaitsRichLinkAttachments ?? false
             let attachmentRows = attachmentRowsByMessageRowID[row.rowID] ?? []
             if change.isNew,
-               row.balloonBundleID == BalloonBundleKind.url.rawValue,
-               !Self.mappedMessagesContainPreview(mappedMessages) || awaitsRichLinkAttachments {
+               (row.balloonBundleID == BalloonBundleKind.url.rawValue && !Self.mappedMessagesContainPreview(mappedMessages))
+                   || awaitsRichLinkAttachments {
                 rememberPendingMessageHydrationCandidate(
                     row: row,
                     chatGUID: change.chatGUID,

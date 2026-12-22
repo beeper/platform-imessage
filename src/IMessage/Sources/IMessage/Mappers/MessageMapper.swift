@@ -97,6 +97,17 @@ struct Mapper {
             partialHeader.apply(to: &richCardMessage)
             partialFooter.apply(to: &richCardMessage)
             messages = [richCardMessage]
+        } else if !messageParts.contains(where: \.isUnsent),
+                  var extensionCard = extensionCardMessage(
+                    partialMessage: partialMessage,
+                    payloadData: payloadData,
+                    bundleKind: bundleKind,
+                    attachments: attachments,
+                    awaitsAttachments: &awaitsRichLinkAttachments
+                  ) {
+            partialHeader.apply(to: &extensionCard)
+            partialFooter.apply(to: &extensionCard)
+            messages = [extensionCard]
         }
 
         if messages.isEmpty,
@@ -396,7 +407,7 @@ struct Mapper {
         return actionText("sent a message from \(appName)")
     }
 
-    private func unsupportedBalloonAppName(bundleID: String, payloadData: Any?) -> String? {
+    func unsupportedBalloonAppName(bundleID: String, payloadData: Any?) -> String? {
         if let payloadData,
            let payloadAppName = balloonPayloadAppName(from: payloadData) {
             return payloadAppName
