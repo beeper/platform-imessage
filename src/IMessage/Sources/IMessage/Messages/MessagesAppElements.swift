@@ -196,20 +196,202 @@ final class MessagesAppElements {
         }
     }
 
-    static func isMessageCell(_ cell: Accessibility.Element, showing content: MessageCellContent) -> Bool {
-        guard let description = try? cell.localizedDescription() else { return false }
+    private struct BubbleSnapshot {
+        let element: Accessibility.Element
+        let description: String
+        let isFromMe: Bool
+        let role: String?
+        let balloonText: String?
+        let isSelected: Bool
+    }
+
+    private static func balloonText(of bubble: Accessibility.Element) -> String? {
+        guard let child = try? bubble.children[0],
+              (try? child.identifier()) == "CKBalloonTextView",
+              let value = try? child.value() as? String
+        else { return nil }
+        return value.replacingOccurrences(of: "\u{fffc}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty
+    }
+
+    private static func bubbleSnapshot(
+        bubble: Accessibility.Element,
+        containerDescription: String? = nil
+    ) -> BubbleSnapshot? {
+        let rawDescription = containerDescription?.nonEmpty ?? (try? bubble.localizedDescription())?.nonEmpty
+        guard let description = rawDescription else { return nil }
         let isFromMe = LocalizedStrings.ownMessageSenders.contains { description.hasPrefix("\($0), ") }
-        return isFromMe == content.isFromMe && "\(description), ".contains(", \(content.text), ")
+        return BubbleSnapshot(
+            element: bubble,
+            description: description,
+            isFromMe: isFromMe,
+            role: try? bubble.role(),
+            balloonText: balloonText(of: bubble),
+            isSelected: (try? bubble.isSelected()) == true
+        )
+    }
+
+    private static func bubbleSnapshots(in transcriptView: Accessibility.Element) throws -> [BubbleSnapshot] {
+        try transcriptView.children().compactMap { container in
+            guard let description = try? container.localizedDescription(), !description.isEmpty,
+                  let bubble = try? container.children[0],
+                  (try? bubble.supportedActions().contains(where: isReactAction)) == true
+            else { return nil }
+            return bubbleSnapshot(bubble: bubble, containerDescription: description)
+        }
+    }
+
+    private static func matches(_ snapshot: BubbleSnapshot, matcher: MessageCellMatcher) -> Bool {
+        guard snapshot.isFromMe == matcher.isFromMe else { return false }
+
+        switch matcher.kind {
+        case .text:
+            guard let text = matcher.text else { return false }
+            if let exact = snapshot.balloonText {
+                return exact == text
+            }
+            return "\(snapshot.description), ".contains(", \(text), ")
+        case .url:
+            if let exact = snapshot.balloonText {
+                return matcher.text.map { exact == $0 } ?? false
+            }
+            guard snapshot.role == "AXLink" || snapshot.balloonText == nil else { return false }
+            if let host = matcher.linkHost {
+                return snapshot.description.lowercased().contains(host)
+            }
+            return snapshot.role == "AXLink"
+        case .attachment:
+            return snapshot.role != "AXLink" && snapshot.balloonText == nil
+        case .other:
+            if let text = matcher.text {
+                if let exact = snapshot.balloonText { return exact == text }
+                return "\(snapshot.description), ".contains(", \(text), ")
+            }
+            return true
+        }
+    }
+
+    static func isMessageCell(_ bubble: Accessibility.Element, matching matcher: MessageCellMatcher) -> Bool {
+        guard let snapshot = bubbleSnapshot(bubble: bubble) else { return false }
+        return matches(snapshot, matcher: matcher)
+    }
+
+    private static func allowsUnanchoredDirectMatch(_ target: MessageCellMatcher) -> Bool {
+        switch target.kind {
+        case .text:
+            return target.text != nil
+        case .url:
+            return target.linkHost != nil || target.text != nil
+        case .attachment:
+            return false
+        case .other:
+            return target.text != nil
+        }
+    }
+
+    private static func matchesLooseFallback(_ snapshot: BubbleSnapshot, target: MessageCellMatcher) -> Bool {
+        guard snapshot.isFromMe == target.isFromMe else { return false }
+        switch target.kind {
+        case .url:
+            return snapshot.role == "AXLink" || snapshot.balloonText == nil
+        case .attachment:
+            return snapshot.role != "AXLink" && snapshot.balloonText == nil
+        case .text, .other:
+            return true
+        }
+    }
+
+    private static func resolveByNeighbors(
+        content: MessageCellContent,
+        snapshots: [BubbleSnapshot],
+        requireDirectTargetMatch: Bool
+    ) -> Accessibility.Element? {
+        let anchors = content.neighbors.filter { $0.matcher.kind == .text || $0.matcher.kind == .url }
+        var candidates = Set<Int>()
+        for anchor in anchors {
+            for idx in snapshots.indices where matches(snapshots[idx], matcher: anchor.matcher) {
+                let candidateIdx = idx - anchor.offset
+                guard snapshots.indices.contains(candidateIdx) else { continue }
+                if requireDirectTargetMatch {
+                    guard matches(snapshots[candidateIdx], matcher: content.target) else { continue }
+                } else {
+                    guard matchesLooseFallback(snapshots[candidateIdx], target: content.target) else { continue }
+                }
+                candidates.insert(candidateIdx)
+            }
+        }
+
+        let beforeNeighbors = content.neighbors.filter { $0.offset < 0 }.sorted { $0.offset > $1.offset }
+        let afterNeighbors = content.neighbors.filter { $0.offset > 0 }.sorted { $0.offset < $1.offset }
+        let minMatches = requireDirectTargetMatch ? 1 : 2
+
+        var scored = [(index: Int, score: Int)]()
+        for candidateIdx in candidates {
+            var matched = 0
+            var immediateConflict = false
+            for side in [beforeNeighbors, afterNeighbors] {
+                for neighbor in side {
+                    let nIdx = candidateIdx + neighbor.offset
+                    guard snapshots.indices.contains(nIdx) else { break }
+                    if matches(snapshots[nIdx], matcher: neighbor.matcher) {
+                        matched += 1
+                    } else {
+                        if abs(neighbor.offset) == 1 {
+                            immediateConflict = true
+                        }
+                        break
+                    }
+                }
+            }
+            if !immediateConflict, matched >= minMatches {
+                scored.append((candidateIdx, matched))
+            }
+        }
+
+        guard let bestScore = scored.map(\.score).max() else { return nil }
+        let winners = scored.filter { $0.score == bestScore }
+        if winners.count == 1 {
+            return snapshots[winners[0].index].element
+        }
+        if requireDirectTargetMatch, content.target.kind == .text {
+            let selectedWinners = winners.filter { snapshots[$0.index].isSelected }
+            if selectedWinners.count == 1 {
+                return snapshots[selectedWinners[0].index].element
+            }
+        }
+        return nil
+    }
+
+    static func describeMessageCellMismatch(
+        content: MessageCellContent,
+        in transcriptView: Accessibility.Element
+    ) -> String {
+        let snapshots = (try? bubbleSnapshots(in: transcriptView)) ?? []
+        let directCount = snapshots.filter { matches($0, matcher: content.target) }.count
+        let cellSummaries = snapshots.enumerated().map { idx, snap in
+            let side = snap.isFromMe ? "me" : "them"
+            let role = snap.role ?? "?"
+            let sel = snap.isSelected ? "*" : ""
+            return "\(idx)\(sel):\(side)/\(role)/t=\(snap.balloonText.map { String($0.count) } ?? "-")"
+        }
+        return "\(content) direct=\(directCount) bubbles=\(snapshots.count) [\(cellSummaries.joined(separator: ", "))]"
     }
 
     static func messageCell(showing content: MessageCellContent, in transcriptView: Accessibility.Element) throws -> Accessibility.Element {
-        let matches = try transcriptView.children().filter {
-            isMessageCell($0, showing: content) && ((try? isMessageContainerCell($0)) ?? false)
+        let snapshots = try bubbleSnapshots(in: transcriptView)
+        let directIndices = snapshots.indices.filter { matches(snapshots[$0], matcher: content.target) }
+        if directIndices.count == 1, !content.hasDuplicateTargetNearby, allowsUnanchoredDirectMatch(content.target) {
+            return snapshots[directIndices[0]].element
         }
-        guard matches.count == 1 else {
-            throw ErrorMessage("Found \(matches.count) message cells showing the target message instead of one")
+        if let anchored = resolveByNeighbors(content: content, snapshots: snapshots, requireDirectTargetMatch: true) {
+            return anchored
         }
-        return try matches[0].children[0]
+        if directIndices.isEmpty,
+           let anchored = resolveByNeighbors(content: content, snapshots: snapshots, requireDirectTargetMatch: false) {
+            return anchored
+        }
+        throw ErrorMessage("Found \(directIndices.count) message cells showing the target message instead of one")
     }
 
     static func firstSelectedMessageCell(in transcriptView: Accessibility.Element) throws -> Accessibility.Element? {

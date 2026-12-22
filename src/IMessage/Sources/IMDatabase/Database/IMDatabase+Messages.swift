@@ -102,6 +102,69 @@ public extension IMDatabase {
 
         return messages.values
     }
+
+    func renderedMessages(
+        in chatGUID: GUID<Chat>,
+        relativeTo message: Message,
+        direction: DateOrdering,
+        limit: Int = 10
+    ) throws -> [Message] {
+        let dateStatement = try cachedStatement(forEscapedSQL: """
+        SELECT cmj.message_date
+        FROM chat c
+        JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+        WHERE c.guid = ? AND cmj.message_id = ?
+        LIMIT 1
+        """).reset()
+        try dateStatement.bind(chatGUID, message.id)
+        let joinDate = try dateStatement.compactMapRowsUntilDone { row -> Int64? in
+            try row[0].optional(Int64.self)
+        }.first
+        guard let anchorDate = joinDate ?? message.dateNanosecondsSinceReferenceDate else {
+            return []
+        }
+
+        let messageColumns = try tableColumns("message")
+        var filters = [
+            "m.item_type = 0",
+            "(m.associated_message_type IS NULL OR m.associated_message_type = 0)",
+        ]
+        if messageColumns.contains("is_empty") {
+            filters.append("COALESCE(m.is_empty, 0) = 0")
+        }
+        if messageColumns.contains("date_retracted") {
+            filters.append("COALESCE(m.date_retracted, 0) = 0")
+        }
+        if messageColumns.contains("was_detonated") {
+            filters.append("COALESCE(m.was_detonated, 0) = 0")
+        }
+        if messageColumns.contains("schedule_type") {
+            filters.append("COALESCE(m.schedule_type, 0) = 0")
+        }
+
+        let boundOp = direction == .newestFirst ? "<=" : ">="
+        let op = direction == .newestFirst ? "<" : ">"
+        let kw = direction.sqlKeyword
+        let statement = try cachedStatement(forEscapedSQL: """
+        \(messagesQuerySelection)
+        FROM chat c
+        CROSS JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+        CROSS JOIN message m ON m.ROWID = cmj.message_id
+        WHERE c.guid = ?
+          AND \(filters.joined(separator: " AND "))
+          AND cmj.message_date \(boundOp) ?
+          AND (cmj.message_date \(op) ? OR cmj.message_id \(op) ?)
+        ORDER BY cmj.message_date \(kw), cmj.message_id \(kw)
+        LIMIT ?
+        """).reset()
+        try statement.bind(chatGUID, anchorDate, anchorDate, message.id, limit)
+
+        var result = [Message]()
+        try statement.stepUntilDone { row in
+            result.append(try Message(row: row))
+        }
+        return result
+    }
 }
 
 private extension Message {

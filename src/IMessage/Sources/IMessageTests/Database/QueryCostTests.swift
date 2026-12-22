@@ -99,6 +99,14 @@ private let queryCases: [QueryCase] = [
             order: .oldestFirst
         )
     },
+    QueryCase("renderedMessages before, huge chat", budget: 3_000) {
+        guard let (message, chatGUID) = try $0.message(with: GUID(Synthetic.messageGUID(count / 2)), withAttachments: false) else { return }
+        _ = try $0.renderedMessages(in: chatGUID, relativeTo: message, direction: .newestFirst, limit: 8)
+    },
+    QueryCase("renderedMessages after, huge chat", budget: 3_000) {
+        guard let (message, chatGUID) = try $0.message(with: GUID(Synthetic.messageGUID(count / 2)), withAttachments: false) else { return }
+        _ = try $0.renderedMessages(in: chatGUID, relativeTo: message, direction: .oldestFirst, limit: 8)
+    },
 
     // Reactions and attachments
     QueryCase("mappedReactionRows recent page, huge chat", budget: 50_000) {
