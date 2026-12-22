@@ -95,22 +95,56 @@ func unquote(_ string: String) -> String {
     return string
 }
 
-func isXHost(_ url: String) -> Bool {
-    guard let host = URL(string: url)?.host else {
-        return false
-    }
-    return host == "twitter.com" || host == "x.com"
-}
-
 private let tweetURLRegex = try! NSRegularExpression(
-    pattern: #"https?://(?:[a-z]+\.)?(?:twitter|x)\.com/(.+?)/status/(\d+)"#
+    pattern: #"^https?://(?:(?:www|mobile|m)\.)?(?:twitter|x)\.com/([^/?#]+)/status(?:es)?/(\d+)(?:[/?#]|$)"#,
+    options: [.caseInsensitive]
 )
 
 func parseTweetURL(_ url: String) -> (username: String, tweetID: String)? {
     guard let match = url.firstMatch(against: tweetURLRegex) else {
         return nil
     }
-    return (username: match[1], tweetID: match[2])
+    let username = match[1]
+    guard username.lowercased() != "i" else {
+        return nil
+    }
+    return (username: username, tweetID: match[2])
+}
+
+private let tweetAuthorPlaceholderNames: Set<String> = [
+    "x",
+    "twitter",
+    "x (formerly twitter)",
+]
+
+private let tweetTitleSuffixRegex = try! NSRegularExpression(
+    pattern: #"\s+on\s+(?:x|twitter)(?::.*)?$"#,
+    options: [.caseInsensitive]
+)
+
+func parseTweetAuthorName(from title: String?, username: String) -> String {
+    guard let firstLine = title?
+        .split(whereSeparator: \.isNewline)
+        .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        .first(where: { !$0.isEmpty }) else {
+        return ""
+    }
+    var name = tweetTitleSuffixRegex.stringByReplacingMatches(
+        in: firstLine,
+        range: NSRange(firstLine.startIndex ..< firstLine.endIndex, in: firstLine),
+        withTemplate: ""
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    let handleToken = "(@\(username))"
+    if !username.isEmpty,
+       let range = name.range(of: handleToken, options: [.caseInsensitive, .backwards]),
+       range.upperBound == name.endIndex || name[range.upperBound].isWhitespace {
+        name = String(name[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let lowered = name.lowercased()
+    if tweetAuthorPlaceholderNames.contains(lowered) || lowered == "@\(username.lowercased())" {
+        return ""
+    }
+    return name
 }
 
 private let legacyAssetAccountPlaceholder = "$accountID"
