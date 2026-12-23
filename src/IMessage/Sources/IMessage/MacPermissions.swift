@@ -161,7 +161,8 @@ public enum MacPermissions {
 
     private static func fullDiskAccessAuthStatus() -> MacPermissionAuthStatus {
         let home = NSHomeDirectory()
-        var paths = [
+        let messagesDatabase = "\(home)/Library/Messages/chat.db"
+        let paths = fileAccessStatus(messagesDatabase).0 == .denied ? [messagesDatabase] : [
             "\(home)/Library/Safari/Bookmarks.plist",
             "/Library/Application Support/com.apple.TCC/TCC.db",
             "/Library/Preferences/com.apple.TimeMachine.plist",
