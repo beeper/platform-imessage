@@ -1496,17 +1496,16 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
     private func sendMessageInField(_ messageField: Accessibility.Element, canPressAgain: Bool = true) async throws {
         log.debug("\(#function): focusing field and pressing return")
         try await focusMessageField(messageField) // focus is partially redundant, hitting enter without focus works too unless another text field is focused
-        let lastRowID = try? db.lastMessageRowID()
         try keyPresser.return() // in some random cases hitting enter will not send the message (even without automation), until the message input is clicked/focused
         log.debug("\(#function): completed initial attempt")
 
         do {
             log.debug("\(#function): will now attempt to verify the send")
 
-            let returnPressedAt = Date()
+            var lastPressedAt = Date()
             var extraPresses = 0
             var fieldStillHasText = false
-            try await retry(withTimeout: 2.5, interval: 0.1) { () async throws in
+            try await retry(withTimeout: canPressAgain ? 3 : 1.5, interval: 0.1) { () async throws in
                 fieldStillHasText = false
                 let message = try messageFieldValue(messageField)
                 if !message.isEmpty {
@@ -1519,14 +1518,9 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     log.warning("\(#function): couldn't verify the send (attempt \(attempt)): \(error)")
                 }
 
-                let nextPressDelay: TimeInterval = extraPresses == 0 ? 1 : 1.5
-                guard canPressAgain, fieldStillHasText, extraPresses < 2, Date().timeIntervalSince(returnPressedAt) >= nextPressDelay else { return }
+                guard canPressAgain, fieldStillHasText, !self.messagesIsManuallyActivated,
+                      extraPresses < 2, Date().timeIntervalSince(lastPressedAt) >= 1 else { return }
                 extraPresses += 1
-
-                if let lastRowID, let sent = try? self.db.sentMessageIDs(since: lastRowID), !sent.isEmpty {
-                    log.debug("\(#function): message was already sent, not pressing enter again")
-                    return
-                }
 
                 if extraPresses == 1 {
                     log.debug("\(#function): focusing and pressing enter again")
@@ -1539,6 +1533,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     try? messageField.press()
                     try? self.keyPresser.return()
                 }
+                lastPressedAt = Date()
             }
 
             log.debug("\(#function): successfully verified the send")
