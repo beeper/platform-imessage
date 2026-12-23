@@ -103,6 +103,29 @@ public extension IMDatabase {
         }.first
     }
 
+    // A message may be committed well before its chat join. Rechecking the
+    // join does not require loading bodies, summaries or preview blobs.
+    package func threadIDs(forMessageRowIDs rowIDs: [Int]) throws -> [Int: String] {
+        var result = [Int: String]()
+        for batch in rowIDs.chunks(ofCount: maxMappedMessageRowsBatchSize) {
+            let statement = try Statement.prepare(escapedSQL: """
+                SELECT m.ROWID, t.guid
+                FROM message AS m
+                INNER JOIN chat_message_join AS cmj ON cmj.message_id = m.ROWID
+                INNER JOIN chat AS t ON t.ROWID = cmj.chat_id
+                WHERE m.ROWID IN (\(placeholders(count: batch.count)))
+                """, for: database)
+            try statement.bind(batch.map { $0 as any SQLiteBindable })
+            try statement.stepUntilDone { row in
+                let id = try row[0].expect(Int.self)
+                if result[id] == nil {
+                    result[id] = try row[1].optional(String.self)
+                }
+            }
+        }
+        return result
+    }
+
     func allThreadGUIDs() throws -> [String] {
         let statement = try cachedStatement(forEscapedSQL: "SELECT guid FROM chat").reset()
         return try statement.compactMapRowsUntilDone { row in
