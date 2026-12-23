@@ -254,7 +254,7 @@ struct OnboardingStepView: View {
     var body: some View {
         MessageBubble(text: text, tl: 16, tr: 16, bl: 8, br: 16)
             .padding(.leading, 310)
-            .padding(.bottom, 8)
+            .padding([.bottom, .trailing], 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
     }
 }
