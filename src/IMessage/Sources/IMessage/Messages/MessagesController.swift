@@ -1503,6 +1503,8 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         do {
             log.debug("\(#function): will now attempt to verify the send")
 
+            let returnPressedAt = Date()
+            var extraPresses = 0
             var fieldStillHasText = false
             try await retry(withTimeout: 2.5, interval: 0.1) { () async throws in
                 fieldStillHasText = false
@@ -1517,14 +1519,16 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     log.warning("\(#function): couldn't verify the send (attempt \(attempt)): \(error)")
                 }
 
-                guard canPressAgain, fieldStillHasText, attempt == 10 || attempt == 15 else { return }
+                let nextPressDelay: TimeInterval = extraPresses == 0 ? 1 : 1.5
+                guard canPressAgain, fieldStillHasText, extraPresses < 2, Date().timeIntervalSince(returnPressedAt) >= nextPressDelay else { return }
+                extraPresses += 1
 
                 if let lastRowID, let sent = try? self.db.sentMessageIDs(since: lastRowID), !sent.isEmpty {
                     log.debug("\(#function): message was already sent, not pressing enter again")
                     return
                 }
 
-                if attempt == 10 {
+                if extraPresses == 1 {
                     log.debug("\(#function): focusing and pressing enter again")
 
                     try await self.focusMessageField(messageField)
