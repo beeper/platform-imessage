@@ -1496,6 +1496,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
     private func sendMessageInField(_ messageField: Accessibility.Element, canPressAgain: Bool = true) async throws {
         log.debug("\(#function): focusing field and pressing return")
         try await focusMessageField(messageField) // focus is partially redundant, hitting enter without focus works too unless another text field is focused
+        let lastRowID = try? db.lastMessageRowID()
         try keyPresser.return() // in some random cases hitting enter will not send the message (even without automation), until the message input is clicked/focused
         log.debug("\(#function): completed initial attempt")
 
@@ -1503,7 +1504,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             log.debug("\(#function): will now attempt to verify the send")
 
             var fieldStillHasText = false
-            try await retry(withTimeout: 1.5, interval: 0.1) { () async throws in
+            try await retry(withTimeout: 2.5, interval: 0.1) { () async throws in
                 fieldStillHasText = false
                 let message = try messageFieldValue(messageField)
                 if !message.isEmpty {
@@ -1516,14 +1517,19 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     log.warning("\(#function): couldn't verify the send (attempt \(attempt)): \(error)")
                 }
 
-                guard canPressAgain, fieldStillHasText else { return }
+                guard canPressAgain, fieldStillHasText, attempt == 10 || attempt == 15 else { return }
 
-                if attempt == 2 {
+                if let lastRowID, let sent = try? self.db.sentMessageIDs(since: lastRowID), !sent.isEmpty {
+                    log.debug("\(#function): message was already sent, not pressing enter again")
+                    return
+                }
+
+                if attempt == 10 {
                     log.debug("\(#function): focusing and pressing enter again")
 
                     try await self.focusMessageField(messageField)
                     try? self.keyPresser.return()
-                } else if attempt == 6 {
+                } else {
                     log.debug("\(#function): focusing and pressing enter again (alt. strategy)")
 
                     try? messageField.press()
