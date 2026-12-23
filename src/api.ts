@@ -454,6 +454,7 @@ export default class AppleiMessage implements PlatformAPI {
     getContactsAuthStatus: () => imessage.MacPermissions.getAuthStatus('contacts'),
     getFullDiskAccessAuthStatus: () => imessage.MacPermissions.getAuthStatus('full-disk-access'),
     getAutomationAuthStatus: () => imessage.MacPermissions.getAuthStatus('automation'),
+    askForAccessibilityAccess: () => imessage.MacPermissions.askForAccessibilityAccess(),
     askForContactsAccess: () => imessage.MacPermissions.askForContactsAccess(),
     askForFullDiskAccess: () => imessage.MacPermissions.askForFullDiskAccess(),
     confirmUNCPrompt: () => imessage.confirmUNCPrompt(),

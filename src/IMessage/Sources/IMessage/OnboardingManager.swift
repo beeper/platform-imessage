@@ -8,9 +8,15 @@ private let log = Logger(imessageLabel: "onboarding-manager")
 
 @MainActor
 final class OnboardingManager {
+    let permission: MacPermissions.AuthType
     private var onboardingWindow: NSWindow?
     private var pollingTimer: Timer?
     private var initialWidth: CGFloat?
+    private var step: OnboardingStep?
+
+    init(permission: MacPermissions.AuthType) {
+        self.permission = permission
+    }
 
     private static var sysPrefsApp: NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier: systemSettingsBundleID).first
@@ -20,15 +26,42 @@ final class OnboardingManager {
         sysPrefsApp?.isActive == true
     }
 
-    static func getPrefsWindowBounds() -> CGRect? {
+    private static func getPrefsWindows() -> [WindowControl.Window.Description] {
         guard let pid = sysPrefsApp?.processIdentifier,
-              let windowDescriptions = try? Window.listDescriptions(.onScreen, excludeDesktopElements: true),
-              let systemSettingsWindow = windowDescriptions.first(where: { $0.owner == pid })
+              let windowDescriptions = try? Window.listDescriptions(.onScreen, excludeDesktopElements: true)
         else {
-            return nil
+            return []
         }
 
-        return systemSettingsWindow.bounds
+        return windowDescriptions.filter { $0.owner == pid }
+    }
+
+    static func getPrefsWindowBounds() -> CGRect? {
+        getPrefsWindows().first?.bounds
+    }
+
+    private func updateGuidedWindow() {
+        guard onboardingWindow == nil || Self.sysPrefsApp != nil else {
+            SystemSettingsOnboarding.stop()
+            return
+        }
+        let windows = Self.getPrefsWindows().filter { $0.layer == 0 }
+        guard let main = windows.last else {
+            onboardingWindow?.setIsVisible(false)
+            return
+        }
+        let sheets = windows.dropLast()
+        createOrUpdateWindow(main.bounds)
+
+        let step = OnboardingStep.current(for: permission, sheetShown: !sheets.isEmpty)
+        if self.step != step {
+            self.step = step
+            onboardingWindow?.contentView = NSHostingView(rootView: OnboardingStepView(step: step))
+        }
+        let authPromptShown = sheets.count > 1
+        if authPromptShown || sheets.contains(where: { $0.bounds.maxY > main.bounds.maxY }) {
+            onboardingWindow?.setIsVisible(false)
+        }
     }
 
     func createOrUpdateWindow(_ bounds: CGRect) {
@@ -67,6 +100,14 @@ final class OnboardingManager {
         pollingTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                guard MacPermissions.getAuthStatus(self.permission) != .authorized else {
+                    SystemSettingsOnboarding.stop()
+                    return
+                }
+                guard !MacPermissions.supportsPerAppControl else {
+                    self.updateGuidedWindow()
+                    return
+                }
                 guard let bounds = Self.getPrefsWindowBounds() else {
                     self.onboardingWindow?.setIsVisible(false)
                     return

@@ -82,12 +82,12 @@ actor MessagesControllerCoordinator<Controller: AnyObject> {
         let pendingController = pendingController
         current = nil
         self.pendingController = nil
+        pendingController?.cancel()
 
         // Finish construction and disposal even if the caller is cancelled.
         // Publish this task before suspending so replacements wait for cleanup.
         let disposal = Task {
-            if let pendingController {
-                let created = try await pendingController.value
+            if let created = try? await pendingController?.value {
                 try await disposeController(created)
             }
 
@@ -184,6 +184,9 @@ private extension MessagesControllerCoordinator {
         } catch {
             if pendingController == controllerTask {
                 pendingController = nil
+            }
+            if error is CancellationError, !Task.isCancelled {
+                throw MessagesControllerCoordinatorError.pendingControllerInvalidated
             }
             throw error
         }
