@@ -184,6 +184,25 @@ public extension IMDatabase {
         try mappedMessageRows(guids: [guid]).first
     }
 
+    func mappedMessageRow(guid: String, inChat chatGUID: String) throws -> MappedMessageRow? {
+        guard let chatRowID = try mappedChatRowID(guid: chatGUID) else {
+            return nil
+        }
+        let messageColumns = try tableColumns("message")
+        let statement = try cachedStatement(forEscapedSQL: """
+        SELECT
+        \(messageSelectionSQL(messageColumns: messageColumns))
+        FROM message AS m
+        INNER JOIN chat_message_join AS cmj ON cmj.message_id = m.ROWID AND cmj.chat_id = ?2
+        INNER JOIN chat AS t ON t.ROWID = cmj.chat_id
+        \(messageHandleJoins)
+        WHERE m.guid = ?1
+        LIMIT 1
+        """).reset()
+        try statement.bind(guid, chatRowID)
+        return try statement.mapRowsUntilDone(MappedMessageRow.self).first
+    }
+
     func mappedLatestVisibleMessageRow(in chatGUID: String? = nil, offset: Int, ownedOnly: Bool = false) throws -> MappedMessageRow? {
         let chatRowID = try chatGUID.flatMap { try mappedChatRowID(guid: $0) }
         if chatGUID != nil, chatRowID == nil {

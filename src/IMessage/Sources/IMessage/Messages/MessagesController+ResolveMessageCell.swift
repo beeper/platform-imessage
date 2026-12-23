@@ -44,9 +44,10 @@ extension MessagesController {
         let cellID: String? = isSonomaOrUp ? nil : message.balloonBundleID
         let isReply: Bool = message.threadOriginatorGUID != nil
         let overlay: Bool = allowOverlay && isMontereyOrUp && (!isReply || allowOverlayForReply)
-        let targetPartIndex = partIndex ?? 0
         let parts = message.parts
-        let targetPart = parts.first { $0.index.rawValue == targetPartIndex }
+        let targetPart = partIndex.map { idx in
+            parts.first { $0.index.rawValue == idx }
+        } ?? (parts.count == 1 ? parts[0] : parts.first { $0.index.rawValue == 0 })
 
         if isReply, !overlay {
             if (partIndex != nil || !parts.isEmpty), targetPart == nil {

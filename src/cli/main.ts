@@ -634,7 +634,21 @@ const commandDefinitions: CommandDefinition[] = [
     requiredAuthorization: MUTATING_AUTH,
     execute: async (args, context) => {
       requireExactArgs(context.command, args, 2)
-      await context.invokeMethod('deleteMessage', [args[0], args[1]])
+      await context.invokeMethod('deleteMessage', [args[0], args[1], true])
+    },
+  },
+  {
+    name: 'delete-message',
+    category: 'Message',
+    summary: 'Delete a message from Messages for yourself.',
+    usage: ['delete-message CHAT_ID MESSAGE_ID'],
+    examples: [
+      'delete-message any;-;sjobs@apple.com C0FFEE12-CAFE-4BAD-8ACE-1234FACE5678',
+    ],
+    requiredAuthorization: MUTATING_AUTH,
+    execute: async (args, context) => {
+      requireExactArgs(context.command, args, 2)
+      await context.invokeMethod('deleteMessage', [args[0], args[1], false])
     },
   },
   {

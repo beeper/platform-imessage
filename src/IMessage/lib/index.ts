@@ -65,7 +65,7 @@ export declare class NativePlatformAPI {
 
   editMessage: (threadID: ThreadID, messageID: MessageID, content: string | undefined) => Promise<void>
 
-  deleteMessage: (threadID: ThreadID, messageID: MessageID) => Promise<void>
+  deleteMessage: (threadID: ThreadID, messageID: MessageID, forEveryone?: boolean) => Promise<void>
 
   sendReadReceipt: (threadID: ThreadID) => Promise<void>
 

@@ -866,7 +866,27 @@ private let commandDefinitions: [CommandDefinition] = [
                 api: api,
                 ownedOnly: true
             )
-            try await api.deleteMessage(threadID: reference.threadID, messageID: reference.messageID)
+            try await api.deleteMessage(threadID: reference.threadID, messageID: reference.messageID, forEveryone: true)
+            return nil
+        }
+    },
+    CommandDefinition(
+        name: "delete-message",
+        category: .message,
+        summary: "Delete a message from Messages for yourself.",
+        usage: ["delete-message MESSAGE_ID", "delete-message CHAT_ID MESSAGE_ID"],
+        examples: ["delete-message C0FFEE12-CAFE-4BAD-8ACE-1234FACE5678", "delete-message latest-1", "delete-message +14155551234 latest"],
+        notes: [threadIDAliasNote, messageIDAliasNote],
+        requiredAuthorization: mutatingAuth
+    ) { args, context in
+        let parsed = try parseMessageReferenceArgs(context.command, args, trailingCount: 0)
+        try await context.invoke(args: args) { api in
+            let reference = try await resolveMessageReference(
+                rawThreadID: parsed.rawThreadID,
+                rawMessageID: parsed.rawMessageID,
+                api: api
+            )
+            try await api.deleteMessage(threadID: reference.threadID, messageID: reference.messageID, forEveryone: false)
             return nil
         }
     },

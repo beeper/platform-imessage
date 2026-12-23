@@ -417,9 +417,9 @@ export default class AppleiMessage implements PlatformAPI {
   loadAttachment = async (messageID: MessageID) =>
     this.swiftPlatformAPI!.loadAttachment(messageID)
 
-  deleteMessage = async (hashedThreadID: ThreadID, messageID: MessageID) => {
+  deleteMessage = async (hashedThreadID: ThreadID, messageID: MessageID, forEveryone?: boolean) => {
     const swiftAPI = this.swiftPlatformAPI!
-    await swiftAPI.deleteMessage(hashedThreadID, messageID)
+    await swiftAPI.deleteMessage(hashedThreadID, messageID, forEveryone)
     this.persistence?.deleteTranscription(hashedThreadID, messageID)
   }
 

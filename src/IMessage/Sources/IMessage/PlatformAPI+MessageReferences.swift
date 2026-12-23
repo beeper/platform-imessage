@@ -18,8 +18,15 @@ extension PlatformAPI {
     }
 
     public func resolveLatestMessageReference(threadID: String? = nil, offset: Int = 0, ownedOnly: Bool = false) async throws -> MessageReference? {
-        try await runDBQuery { db, _, _ in
-            try Self.resolveLatestMessageReference(db: db, threadID: threadID, offset: offset, ownedOnly: ownedOnly)
+        try await runDBQuery { db, currentUser, accountID in
+            try Self.resolveLatestMessageReference(
+                db: db,
+                threadID: threadID,
+                offset: offset,
+                ownedOnly: ownedOnly,
+                currentUserID: currentUser.id,
+                accountID: accountID
+            )
         }
     }
 
@@ -50,7 +57,9 @@ extension PlatformAPI {
         db: IMDatabase,
         threadID publicThreadID: String?,
         offset: Int,
-        ownedOnly: Bool = false
+        ownedOnly: Bool = false,
+        currentUserID: String = "",
+        accountID: String = ""
     ) throws -> MessageReference? {
         guard offset >= 0 else { return nil }
         let resolvedOriginalThreadID = try publicThreadID.map { try originalThreadID(db: db, $0) }
@@ -60,9 +69,17 @@ extension PlatformAPI {
         guard let threadID = try resolvedOriginalThreadID ?? messageRow.threadID ?? db.threadIDForMessage(rowID: messageRow.rowID) else {
             return nil
         }
+        let mapped = (try? mappedMessages(
+            db: db,
+            messageRow: messageRow,
+            threadID: threadID,
+            currentUserID: currentUserID,
+            accountID: accountID
+        )) ?? []
+        let messageID = mapped.first(where: { $0.id == messageRow.guid })?.id ?? mapped.first?.id ?? messageRow.guid
         return MessageReference(
             threadID: Hasher.thread.tokenizeRemembering(pii: threadID),
-            messageID: messageRow.guid
+            messageID: messageID
         )
     }
 }

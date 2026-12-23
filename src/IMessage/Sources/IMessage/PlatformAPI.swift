@@ -361,30 +361,133 @@ public final class PlatformAPI {
         }
     }
 
-    public func deleteMessage(threadID publicThreadID: String, messageID: String) async throws {
+    public func deleteMessage(threadID publicThreadID: String, messageID: String, forEveryone: Bool = true) async throws {
         let threadID = try originalThreadID(for: publicThreadID)
         let (guid, partIndex) = messageIDParts(fromID: messageID)
-        let isErrored = (try? await runDBQuery { db, _, _ in
-            try db.mappedMessageRow(guid: guid).map { $0.error != 0 } ?? false
-        }) ?? false
-        guard isErrored else {
-            try await withMessagesController { try await $0.undoSend(threadID: threadID, messageID: messageID) }
+        if let partIndex, partIndex < 0 {
+            throw ErrorMessage("Cannot delete message part \(messageID)")
+        }
+        enum DeleteTarget {
+            case alreadyDeleted
+            case live(row: MappedMessageRow, beforeMappedIDs: [String], targetPartIndex: Int?, controllerMessageID: String)
+        }
+        let target = try await runDBQuery { db, currentUser, accountID -> DeleteTarget in
+            guard let row = try db.mappedMessageRow(guid: guid, inChat: threadID) else {
+                if !forEveryone,
+                   let anyRow = try db.mappedMessageRow(guid: guid),
+                   anyRow.threadID == nil {
+                    return .alreadyDeleted
+                }
+                throw ErrorMessage("Could not find message \(messageID)")
+            }
+            let beforeMessages = try Self.mappedMessages(
+                db: db,
+                messageRow: row,
+                threadID: threadID,
+                currentUserID: currentUser.id,
+                accountID: accountID
+            )
+            guard let beforeMessage = beforeMessages.first(where: { $0.id == messageID }) else {
+                throw ErrorMessage("Could not find message \(messageID)")
+            }
+            guard beforeMessage.isAction != true else {
+                throw ErrorMessage("Cannot delete action message \(messageID)")
+            }
+            let dbParts = try db.message(with: GUID<Message>(stringLiteral: guid), withAttachments: false)?.message.parts ?? []
+            let mapper = Mapper(
+                messageRow: row,
+                attachmentRows: [],
+                reactionRows: [],
+                currentUserID: currentUser.id,
+                accountID: accountID
+            )
+            let decodedParts = mapper.decodeAttributedMessageParts(summaryInfo: mapper.parseSummaryInfo())
+            if !forEveryone || row.error != 0,
+               decodedParts.contains(where: \.isUnsent),
+               dbParts.count > 1 {
+                throw ErrorMessage("Cannot locally delete individual parts of a partially unsent message \(messageID)")
+            }
+            let targetPartIndex: Int?
+            if !decodedParts.isEmpty {
+                let matchedPart = decodedParts.first { part in
+                    let id = part.index == 0 ? guid : "\(guid)_\(part.index)"
+                    return id == messageID
+                }
+                if let originalPart = matchedPart?.originalPart {
+                    let sharingCount = decodedParts.filter { $0.originalPart == originalPart }.count
+                    guard sharingCount == 1 else {
+                        throw ErrorMessage("Cannot delete split message part \(messageID)")
+                    }
+                    guard dbParts.contains(where: { $0.index.rawValue == originalPart }) else {
+                        throw ErrorMessage("Could not find message part \(messageID)")
+                    }
+                    targetPartIndex = originalPart
+                } else if dbParts.count == 1 {
+                    targetPartIndex = dbParts[0].index.rawValue
+                } else if let partIndex {
+                    guard dbParts.contains(where: { $0.index.rawValue == partIndex }) else {
+                        throw ErrorMessage("Could not find message part \(messageID)")
+                    }
+                    targetPartIndex = partIndex
+                } else {
+                    targetPartIndex = dbParts.first(where: { $0.index.rawValue == 0 })?.index.rawValue
+                }
+            } else if dbParts.isEmpty {
+                targetPartIndex = nil
+            } else if let partIndex {
+                guard dbParts.contains(where: { $0.index.rawValue == partIndex }) else {
+                    throw ErrorMessage("Could not find message part \(messageID)")
+                }
+                targetPartIndex = partIndex
+            } else {
+                targetPartIndex = dbParts.count == 1 ? dbParts[0].index.rawValue : dbParts.first(where: { $0.index.rawValue == 0 })?.index.rawValue
+            }
+            let controllerMessageID: String
+            if dbParts.count > 1, let targetPartIndex {
+                controllerMessageID = targetPartIndex == 0 ? guid : "\(guid)_\(targetPartIndex)"
+            } else {
+                controllerMessageID = guid
+            }
+            return .live(row: row, beforeMappedIDs: beforeMessages.map(\.id), targetPartIndex: targetPartIndex, controllerMessageID: controllerMessageID)
+        }
+
+        guard case let .live(row, beforeMappedIDs, targetPartIndex, controllerMessageID) = target else {
+            try await EventWatcherLifecycle.shared.sendEvents([
+                .deleteMessages(threadID: publicThreadID, ids: [messageID])
+            ])
             return
         }
 
-        try await withMessagesController { try await $0.deleteMessage(threadID: threadID, messageID: messageID) }
-        if partIndex == nil {
-            try await retry(withTimeout: messageDeleteLandTimeout, interval: 0.1) {
-                let isInThread = try await self.runDBQuery { db, _, _ in
-                    try db.mappedMessageRow(guid: guid)?.threadID != nil
+        if forEveryone, row.error == 0 {
+            guard row.isFromMe != 0 else {
+                throw ErrorMessage("Can only unsend your own messages")
+            }
+            if row.service.map(Chat.ServiceName.init(rawValue:))?.isSMS == true {
+                throw ErrorMessage("Can only unsend iMessages")
+            }
+            try await withMessagesController { try await $0.undoSend(threadID: threadID, messageID: controllerMessageID) }
+            return
+        }
+
+        try await withMessagesController { try await $0.deleteMessage(threadID: threadID, messageID: controllerMessageID) }
+        let removedWholeMessage: Bool = try await retry(withTimeout: messageDeleteLandTimeout, interval: 0.1) {
+            try await self.runDBQuery { db, _, _ in
+                guard try db.mappedMessageRow(guid: guid, inChat: threadID) != nil else {
+                    return true
                 }
-                guard !isInThread else {
-                    throw ErrorMessage("Messages didn't delete \(messageID)")
+                if let targetPartIndex {
+                    let afterParts = try db.message(with: GUID<Message>(stringLiteral: guid), withAttachments: false)?.message.parts ?? []
+                    if !afterParts.contains(where: { $0.index.rawValue == targetPartIndex }) {
+                        return false
+                    }
                 }
+                throw ErrorMessage("Messages didn't delete \(messageID)")
             }
         }
+
+        let removedIDs = removedWholeMessage && !beforeMappedIDs.isEmpty ? beforeMappedIDs : [messageID]
         try await EventWatcherLifecycle.shared.sendEvents([
-            .deleteMessages(threadID: publicThreadID, ids: [messageID])
+            .deleteMessages(threadID: publicThreadID, ids: removedIDs)
         ])
     }
 
@@ -888,16 +991,19 @@ public final class PlatformAPI {
         try await runDBQuery { db, currentUser, accountID in
             var messages = [PlatformSDK.Message]()
             for sentMessageID in sentMessageIDs {
-                guard let message = try Self.messageObject(
-                    db: db,
-                    threadID: nil,
-                    messageID: sentMessageID.guid,
-                    currentUserID: currentUser.id,
-                    accountID: accountID
-                ) else {
+                guard let row = try db.mappedMessageRow(guid: sentMessageID.guid) else {
                     continue
                 }
-                messages.append(message)
+                let mapped = try Self.mappedMessages(
+                    db: db,
+                    messageRow: row,
+                    threadID: row.threadID ?? "",
+                    currentUserID: currentUser.id,
+                    accountID: accountID
+                )
+                if let message = mapped.first(where: { $0.id == sentMessageID.guid }) ?? mapped.first {
+                    messages.append(message)
+                }
             }
             return messages
         }
@@ -1005,6 +1111,23 @@ public final class PlatformAPI {
         )
     }
 
+    nonisolated static func mappedMessages(
+        db: IMDatabase,
+        messageRow: MappedMessageRow,
+        threadID: String,
+        currentUserID: String,
+        accountID: String
+    ) throws -> [PlatformSDK.Message] {
+        let payloadRows = try messagePayloadRows(db: db, messageRows: [messageRow], threadID: threadID)
+        return try mapAndHashMessages(
+            messageRows: [messageRow],
+            attachmentRows: payloadRows.attachmentRows,
+            reactionRows: payloadRows.reactionRows,
+            currentUserID: currentUserID,
+            accountID: accountID
+        )
+    }
+
     nonisolated static func messageObject(
         db: IMDatabase,
         threadID publicThreadID: String?,
@@ -1014,15 +1137,20 @@ public final class PlatformAPI {
     ) throws -> PlatformSDK.Message? {
         let threadID = try publicThreadID.map { try originalThreadID(db: db, $0) }
         let messageGUID = messageGUID(fromID: messageID)
-        guard let messageRow = try db.mappedMessageRow(guid: messageGUID) else {
+        let messageRow: MappedMessageRow?
+        if let threadID {
+            messageRow = try db.mappedMessageRow(guid: messageGUID, inChat: threadID)
+        } else {
+            messageRow = try db.mappedMessageRow(guid: messageGUID)
+        }
+        guard let messageRow else {
             return nil
         }
 
-        let payloadRows = try messagePayloadRows(db: db, messageRows: [messageRow], threadID: threadID ?? "")
-        let messages = try mapAndHashMessages(
-            messageRows: [messageRow],
-            attachmentRows: payloadRows.attachmentRows,
-            reactionRows: payloadRows.reactionRows,
+        let messages = try mappedMessages(
+            db: db,
+            messageRow: messageRow,
+            threadID: threadID ?? "",
             currentUserID: currentUserID,
             accountID: accountID
         )

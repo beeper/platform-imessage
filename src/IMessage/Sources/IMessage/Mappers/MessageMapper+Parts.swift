@@ -20,6 +20,7 @@ extension Mapper {
         var handledDeletedParts = [Int]()
         var lastSeenPart: Int?
         let deletedParts = messageSummaryInfo.array("rp").compactMap { ($0 as? NSNumber)?.intValue }
+        let useOriginalPartIndex = deletedParts.isEmpty
 
         for fragment in fragments {
             let attributes = fragment.attributes
@@ -46,9 +47,10 @@ extension Mapper {
             let end = fragment.scalarRange.upperBound + handledDeletedParts.count
 
             if let attachmentID {
-                parts.append(.attachment(index: parts.count, originalPart: partNumber, end: end, attachmentID: attachmentID))
+                let index = Self.nextPartIndex(partNumber: partNumber, useOriginalPartIndex: useOriginalPartIndex, existing: parts)
+                parts.append(.attachment(index: index, originalPart: partNumber, end: end, attachmentID: attachmentID))
             } else {
-                appendTextFragment(fragment, partNumber: partNumber, from: from, end: end, to: &parts)
+                appendTextFragment(fragment, partNumber: partNumber, useOriginalPartIndex: useOriginalPartIndex, from: from, end: end, to: &parts)
             }
         }
 
@@ -79,15 +81,37 @@ extension Mapper {
         )
     }
 
+    private static func nextPartIndex(partNumber: Int?, useOriginalPartIndex: Bool, existing: [MessagePart]) -> Int {
+        let used = Set(existing.map(\.index))
+        if useOriginalPartIndex, let partNumber, partNumber >= 0, !used.contains(partNumber) {
+            return partNumber
+        }
+        var candidate = existing.count
+        while used.contains(candidate) {
+            candidate += 1
+        }
+        return candidate
+    }
+
     private func appendTextFragment(
         _ fragment: AttributedBodyDecoder.Fragment,
         partNumber: Int?,
+        useOriginalPartIndex: Bool,
         from: Int,
         end: Int,
         to parts: inout [MessagePart]
     ) {
-        if partNumber == nil || parts.isEmpty || !parts[parts.count - 1].isText {
-            parts.append(.text(index: parts.count, originalPart: partNumber, end: 0, text: "", attributes: nil))
+        if fragment.attributes["__kIMChipListAttributeName"] != nil,
+           String(fragment.text).replacingOccurrences(of: "\u{ffff}", with: "").isEmpty {
+            return
+        }
+        let startsNewTextPart = partNumber == nil
+            || parts.isEmpty
+            || !parts[parts.count - 1].isText
+            || (parts[parts.count - 1].originalPart != nil && parts[parts.count - 1].originalPart != partNumber)
+        if startsNewTextPart {
+            let index = Self.nextPartIndex(partNumber: partNumber, useOriginalPartIndex: useOriginalPartIndex, existing: parts)
+            parts.append(.text(index: index, originalPart: partNumber, end: 0, text: "", attributes: nil))
         }
         guard case let .text(index, originalPart, _, existingText, existingAttributes) = parts[parts.count - 1] else {
             return

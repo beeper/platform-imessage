@@ -124,8 +124,8 @@ import PlatformSDK
         try await api.sendActivityIndicator(type: type, threadID: threadID)
     }
 
-    @NodeMethod func deleteMessage(threadID: String, messageID: String) async throws {
-        try await api.deleteMessage(threadID: threadID, messageID: messageID)
+    @NodeMethod func deleteMessage(threadID: String, messageID: String, forEveryone: Bool?) async throws {
+        try await api.deleteMessage(threadID: threadID, messageID: messageID, forEveryone: forEveryone ?? true)
     }
 
     @NodeMethod func sendReadReceipt(threadID: String) async throws {
