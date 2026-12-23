@@ -442,6 +442,8 @@ export default class AppleiMessage implements PlatformAPI {
     canAccessMessagesDir: () => imessage.MacPermissions.canAccessMessagesDir().then(() => true, () => false),
     askForAutomationAccess: () => imessage.MacPermissions.askForAutomationAccess().then(() => true),
     askForMessagesDirAccess: () => imessage.MacPermissions.askForMessagesDirAccess(),
+    // Used by Beeper Desktop (AccountStore).
+    getAccessibilityPermissionLabel: () => imessage.MacPermissions.getPermissionLabel('accessibility'),
     /** Titles as System Settings > Privacy & Security shows them, in its language. */
     getPermissionLabels: async (): Promise<Record<NativeMacPermissionAuthType, string>> => {
       const types = ['accessibility', 'contacts', 'full-disk-access', 'automation'] as const
