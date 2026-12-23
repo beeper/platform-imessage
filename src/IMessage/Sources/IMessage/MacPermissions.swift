@@ -29,7 +29,6 @@ public enum MacPermissions {
     private static let lastFullDiskAccessFailure = Protected<String?>()
     private static let promptedForMissingAccessibility = Protected(false)
     private static let promptedForMessagesControl = Protected(false)
-    private static let promptWait = Protected<Task<Void, Never>?>()
     private static let targetBundleIdentifierOption = dlsym(dlopen(nil, RTLD_NOW), "kAXTrustedCheckOptionTargetBundleIdentifier")
         .map { $0.assumingMemoryBound(to: CFString.self).pointee as String }
 
@@ -103,18 +102,10 @@ public enum MacPermissions {
         if shouldPrompt {
             log.warning("Messages isn't set to Always, asking macOS to prompt")
             _ = canControl(messagesBundleID, prompting: true)
+            await waitForAccessibilityPrompt(visible: true, timeout: 1)
         }
-        let wait = Task {
-            if shouldPrompt { await waitForAccessibilityPrompt(visible: true, timeout: 1) }
-            await waitForAccessibilityPrompt(visible: false, timeout: 30)
-        }
-        promptWait.withLock { $0 = wait }
-        await wait.value
+        await waitForAccessibilityPrompt(visible: false, timeout: 30)
         return canControl(messagesBundleID)
-    }
-
-    static func stopWaitingForPrompt() {
-        promptWait.withLock { $0?.cancel() }
     }
 
     private static func waitForAccessibilityPrompt(visible: Bool, timeout: TimeInterval) async {
