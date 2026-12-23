@@ -41,20 +41,25 @@ final class OnboardingManager {
     }
 
     private func updateGuidedWindow() {
+        guard onboardingWindow == nil || Self.sysPrefsApp != nil else {
+            SystemSettingsOnboarding.stop()
+            return
+        }
         let windows = Self.getPrefsWindows().filter { $0.layer == 0 }
         guard let main = windows.last else {
             onboardingWindow?.setIsVisible(false)
             return
         }
-        let sheet = windows.dropLast().first
+        let sheets = windows.dropLast()
         createOrUpdateWindow(main.bounds)
 
-        let step = OnboardingStep.current(for: permission, sheetShown: sheet != nil)
+        let step = OnboardingStep.current(for: permission, sheetShown: !sheets.isEmpty)
         if self.step != step {
             self.step = step
             onboardingWindow?.contentView = NSHostingView(rootView: OnboardingStepView(step: step))
         }
-        if let sheet, sheet.bounds.maxY > main.bounds.maxY {
+        let authPromptShown = sheets.count > 1
+        if authPromptShown || sheets.contains(where: { $0.bounds.maxY > main.bounds.maxY }) {
             onboardingWindow?.setIsVisible(false)
         }
     }

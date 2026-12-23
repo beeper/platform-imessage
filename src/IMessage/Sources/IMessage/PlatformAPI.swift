@@ -548,6 +548,8 @@ public final class PlatformAPI {
                     throw ErrorMessage("Messages didn't mark \(publicThreadID) read (\(path))")
                 }
             }
+        } shouldRetry: {
+            !($0 is MessagesControlPermissionError)
         } onError: { _, retriesLeft, error in
             platformLog.error("sendReadReceipt failed, retries left: \(retriesLeft): \(error)")
             self.reportErrorMessage("imessage sendReadReceipt failed: \(error)")
@@ -871,7 +873,7 @@ public final class PlatformAPI {
             }
             try await afterAttempt?(context)
             return context
-        }, shouldRetry: shouldRetry, onError: { _, retriesLeft, error in
+        }, shouldRetry: { !($0 is MessagesControlPermissionError) && shouldRetry?($0) ?? true }, onError: { _, retriesLeft, error in
             platformLog.error("\(name) failed, retries left: \(retriesLeft): \(error)")
             self.reportErrorMessage("imessage \(name) failed: \(error)")
         })

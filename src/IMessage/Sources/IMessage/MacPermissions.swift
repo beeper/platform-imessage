@@ -18,6 +18,12 @@ public enum MacPermissionAuthStatus: String, Sendable {
     case notDetermined = "not determined"
 }
 
+struct MessagesControlPermissionError: Error, CustomStringConvertible {
+    let description = AXIsProcessTrusted()
+        ? "Beeper isn't allowed to control Messages"
+        : "Beeper does not have \(LocalizedStrings.accessibilityPermissionLabel) permission"
+}
+
 public enum MacPermissions {
     private static let accessManager = MessagesAccessManager()
     private static let lastFullDiskAccessFailure = Protected<String?>()
@@ -90,13 +96,16 @@ public enum MacPermissions {
     private static func askToControlMessages() async -> Bool {
         log.warning("Messages isn't set to Always, asking macOS to prompt")
         _ = canControl(messagesBundleID, prompting: true)
-        try? await retry(withTimeout: 1, interval: 0.1) {
-            guard isAccessibilityPromptVisible else { throw ErrorMessage("prompt not visible yet") }
-        }
-        try? await retry(withTimeout: 30, interval: 0.25) {
-            guard !isAccessibilityPromptVisible else { throw ErrorMessage("prompt not answered yet") }
-        }
+        await waitForAccessibilityPrompt(visible: true, timeout: 1)
+        await waitForAccessibilityPrompt(visible: false, timeout: 30)
         return canControl(messagesBundleID)
+    }
+
+    private static func waitForAccessibilityPrompt(visible: Bool, timeout: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while isAccessibilityPromptVisible != visible, Date() < deadline {
+            guard (try? await Task.sleep(forTimeInterval: 0.1)) != nil else { return }
+        }
     }
 
     private static var isAccessibilityPromptVisible: Bool {
