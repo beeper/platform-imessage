@@ -1186,7 +1186,9 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     try await elements.menuDeleteItem.press()
                 }
             }
-            try? await elements.alertSheetDeleteButton.press()
+            if let deleteButton = try? await elements.alertSheetDeleteButton {
+                try deleteButton.press()
+            }
         }
     }
 

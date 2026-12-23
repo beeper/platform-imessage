@@ -138,7 +138,9 @@ struct Mapper {
 
         return messages.map { message in
             var message = message
-            assignReactions(to: &message, filterIndex: messages.count == 1 ? nil : message.extra.int("part"))
+            let part = message.extra.int("part")
+            let filterIndex = messages.count == 1 && (part ?? 0) == 0 ? nil : part
+            assignReactions(to: &message, filterIndex: filterIndex)
             return message.message()
         }
     }
@@ -326,7 +328,7 @@ struct Mapper {
     ) -> [MessageDraft] {
         parts.enumerated().map { partIndex, part in
             var message = partialMessage
-            if parts.count > 1 {
+            if parts.count > 1 || part.index > 0 {
                 message.extra["part"] = part.index
             }
             if !editInfo.shouldApplyEditedTimestamp(to: part, outputPartCount: parts.count) {
