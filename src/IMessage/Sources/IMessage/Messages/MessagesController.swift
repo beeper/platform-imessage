@@ -1502,8 +1502,10 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         do {
             log.debug("\(#function): will now attempt to verify the send")
 
+            let pressedAt = Date()
+            var pressedAgain = false
             var fieldStillHasText = false
-            try await retry(withTimeout: 1.5, interval: 0.1) { () async throws in
+            try await retry(withTimeout: canPressAgain ? 3 : 1.5, interval: 0.1) { () async throws in
                 fieldStillHasText = false
                 let message = try messageFieldValue(messageField)
                 if !message.isEmpty {
@@ -1516,19 +1518,14 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     log.warning("\(#function): couldn't verify the send (attempt \(attempt)): \(error)")
                 }
 
-                guard canPressAgain, fieldStillHasText else { return }
+                guard canPressAgain, !pressedAgain, fieldStillHasText, !self.messagesIsManuallyActivated,
+                      Date().timeIntervalSince(pressedAt) >= 2 else { return }
+                pressedAgain = true
 
-                if attempt == 2 {
-                    log.debug("\(#function): focusing and pressing enter again")
-
-                    try await self.focusMessageField(messageField)
-                    try? self.keyPresser.return()
-                } else if attempt == 6 {
-                    log.debug("\(#function): focusing and pressing enter again (alt. strategy)")
-
-                    try? messageField.press()
-                    try? self.keyPresser.return()
-                }
+                log.debug("\(#function): focusing and pressing enter again")
+                try await self.focusMessageField(messageField)
+                try? messageField.press()
+                try? self.keyPresser.return()
             }
 
             log.debug("\(#function): successfully verified the send")
