@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react'
 import cn from 'clsx'
 import { AuthProps, texts } from '@textshq/platform-sdk'
 import type PAPI from '../api'
-import type { NativeMacPermissionAuthStatus, NativeMacPermissionAuthType } from '../IMessage/lib'
+import type { NativeMacPermissionAuthStatus, NativeMacPermissionAuthType, NativeMacSetupLabel } from '../IMessage/lib'
 
 import { BINARIES_DIR_PATH, IS_BIG_SUR_OR_UP, IS_VENTURA_OR_UP, MIN_MACOS_VERSION_ERROR, REQUIRES_FULL_DISK_ACCESS, SUPPORTS_PER_APP_CONTROL } from '../common-constants'
 import useAsync from './use-async'
@@ -175,6 +175,12 @@ const ChecklistPage: React.FC<Props> = props => {
     () => callProxiedFn<Partial<Record<NativeMacPermissionAuthType, string>>>('getPermissionLabels'),
     [callProxiedFn],
   ))
+  const { value: setupLabels } = useAsync(useCallback(
+    () => callProxiedFn<Partial<Record<NativeMacSetupLabel, string>>>('getSetupLabels'),
+    [callProxiedFn],
+  ))
+  const messagesAppName = setupLabels?.['messages-app'] || 'Messages'
+  const fullDiskAccessLabel = permissionLabels?.['full-disk-access'] || 'Full Disk Access'
   const { authorized: contactsAuthorized } = useMacPermission(callProxiedFn, 'contacts')
   const { authorized: axAuthorized } = useMacPermission(callProxiedFn, 'accessibility')
   const { authorized: dataAuthorized, refreshAuthorization: refreshDataAuthorization } = useMacPermission(callProxiedFn, REQUIRES_FULL_DISK_ACCESS ? 'full-disk-access' : 'messages-data')
@@ -241,9 +247,9 @@ const ChecklistPage: React.FC<Props> = props => {
       completed: axAuthorized ?? false,
       action: authorizeAX,
       info: 'To connect with iMessage, Beeper briefly takes control of the Messages app when necessary.',
-      subtitle: SUPPORTS_PER_APP_CONTROL ? 'Beeper only needs to control Messages.' : 'Also used to guide setup automatically.',
+      subtitle: SUPPORTS_PER_APP_CONTROL ? `Beeper only needs to control ${messagesAppName}.` : 'Also used to guide setup automatically.',
       more: SUPPORTS_PER_APP_CONTROL
-        ? <div onClick={authorizeAX}>Try clicking the + button to add {appName}, then choosing Messages and setting it to Always &rarr;</div>
+        ? <div onClick={authorizeAX}>Try clicking the + button to add {appName}, then choosing {messagesAppName} and setting it to {setupLabels?.['always-allow'] || 'Always'} &rarr;</div>
         : <div onClick={openAXPrefs}>Try adding {appName} manually by clicking the + button and selecting it from your Applications folder &rarr;</div>,
       showMore,
     },
@@ -258,14 +264,14 @@ const ChecklistPage: React.FC<Props> = props => {
     },
     {
       icon: <svg className="icon" viewBox="0 0 16 16" height="1em" width="1em"><path d="M4 7V5a4 4 0 0 1 8 0v2h1a1 1 0 0 1 1 1v7H2V8a1 1 0 0 1 1-1h1Zm2 0h4V5a2 2 0 1 0-4 0v2Z" /></svg>,
-      title: REQUIRES_FULL_DISK_ACCESS ? permissionLabels?.['full-disk-access'] || 'Full Disk Access' : 'Messages Data',
+      title: REQUIRES_FULL_DISK_ACCESS ? fullDiskAccessLabel : 'Messages Data',
       completed: dataAuthorized ?? false,
       action: REQUIRES_FULL_DISK_ACCESS ? authorizeFullDiskAccess : authorizeMessagesDir,
       info: REQUIRES_FULL_DISK_ACCESS
         ? 'Beeper needs Full Disk Access to read Messages data and attachments.'
         : 'To connect with iMessage, Beeper needs to be able to read your messages.',
       more: SUPPORTS_PER_APP_CONTROL
-        ? <div onClick={authorizeFullDiskAccess}>Try clicking the + button to add {appName} to Full Disk Access, then choosing Bypass System Protections &rarr;</div>
+        ? <div onClick={authorizeFullDiskAccess}>Try clicking the + button to add {appName} to {fullDiskAccessLabel}, then choosing {setupLabels?.['bypass-system-protections'] || 'Bypass System Protections'} &rarr;</div>
         : <div onClick={authorizeFullDiskAccess}>Try granting Full Disk Access to {appName} in {sysPrefsAppName} &rarr;</div>,
       showMore,
     },

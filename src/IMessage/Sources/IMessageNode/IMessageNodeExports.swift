@@ -71,6 +71,12 @@ enum IMessageNodeExports {
             }
             return await Task.detached { authType.label }.value
         },
+        "getSetupLabel": NodeFunction { (name: String) async throws -> String in
+            guard let setupLabel = MacPermissions.SetupLabel(rawValue: name) else {
+                throw ErrorMessage("unknown setup label: \(name)")
+            }
+            return await Task.detached { setupLabel.label }.value
+        },
         "getAuthStatus": NodeFunction { (type: String) in
             guard let authType = MacPermissions.AuthType(rawValue: type) else {
                 throw ErrorMessage("unknown macOS permission type: \(type)")

@@ -233,9 +233,9 @@ enum OnboardingStep {
     var text: String {
         switch self {
         case .addApp: "Click + and choose \(PermissionsAppName.current)"
-        case .chooseMessages: "Click \(LocalizedStrings.chooseAppsButton), then + to add Messages"
-        case .alwaysAllowMessages: "Set Messages to \(LocalizedStrings.alwaysAllowOption)"
-        case .openAppDetails: "Click ⓘ next to \(PermissionsAppName.current), then set Messages to \(LocalizedStrings.alwaysAllowOption)"
+        case .chooseMessages: "Click \(LocalizedStrings.chooseAppsButton), then + to add \(LocalizedStrings.messagesAppName)"
+        case .alwaysAllowMessages: "Set \(LocalizedStrings.messagesAppName) to \(LocalizedStrings.alwaysAllowOption)"
+        case .openAppDetails: "Click ⓘ next to \(PermissionsAppName.current), then set \(LocalizedStrings.messagesAppName) to \(LocalizedStrings.alwaysAllowOption)"
         case .openFullDiskAccess: "Open \(LocalizedStrings.fullDiskAccessPermissionLabel), click + and choose \(PermissionsAppName.current)"
         case .bypassSystemProtections: "Click \(LocalizedStrings.bypassSystemProtectionsButton) so your photos and files show up too"
         }

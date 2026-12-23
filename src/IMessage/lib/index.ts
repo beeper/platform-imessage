@@ -94,8 +94,11 @@ export declare class NativePlatformAPI {
   dispose: NativeVoidPlatformAPIMethod<'dispose'>
 }
 
+export type NativeMacSetupLabel = 'messages-app' | 'always-allow' | 'bypass-system-protections'
+
 export type NativeMacPermissions = {
   getPermissionLabel: (authType: NativeMacPermissionAuthType) => Promise<string>
+  getSetupLabel: (name: NativeMacSetupLabel) => Promise<string>
   getAuthStatus: (authType: NativeMacPermissionAuthType) => NativeMacPermissionAuthStatus
   askForAccessibilityAccess: () => void
   askForContactsAccess: () => Promise<NativeMacPermissionAuthStatus>
