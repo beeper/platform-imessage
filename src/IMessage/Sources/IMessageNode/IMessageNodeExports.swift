@@ -13,6 +13,10 @@ enum IMessageNodeExports {
             }
         }
     }()
+
+    static func guideText(_ json: String?) -> [String: String] {
+        json.flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) } ?? [:]
+    }
 }
 
 #NodeModule {
@@ -56,8 +60,8 @@ enum IMessageNodeExports {
     ]
 
     dict["SystemSettingsOnboarding"] = try [
-        "start": NodeFunction { () async in
-            await SystemSettingsOnboarding.start()
+        "start": NodeFunction { (guideText: String?) async in
+            await SystemSettingsOnboarding.start(text: IMessageNodeExports.guideText(guideText))
         },
         "stop": NodeFunction { () async in
             await SystemSettingsOnboarding.stop()
@@ -83,15 +87,15 @@ enum IMessageNodeExports {
             }
             return MacPermissions.getAuthStatus(authType).rawValue
         },
-        "askForAccessibilityAccess": NodeFunction {
-            MacPermissions.askForAccessibilityAccess()
+        "askForAccessibilityAccess": NodeFunction { (guideText: String?) in
+            MacPermissions.askForAccessibilityAccess(guideText: IMessageNodeExports.guideText(guideText))
             return undefined
         },
         "askForContactsAccess": NodeFunction { () async throws in
             try await MacPermissions.askForContactsAccess().rawValue
         },
-        "askForFullDiskAccess": NodeFunction {
-            MacPermissions.askForFullDiskAccess()
+        "askForFullDiskAccess": NodeFunction { (guideText: String?) in
+            MacPermissions.askForFullDiskAccess(guideText: IMessageNodeExports.guideText(guideText))
             return undefined
         },
         "askForMessagesDirAccess": NodeFunction {

@@ -61,12 +61,18 @@ public enum MacPermissions {
         case messagesApp = "messages-app"
         case alwaysAllow = "always-allow"
         case bypassSystemProtections = "bypass-system-protections"
+        case chooseApps = "choose-apps"
+        case systemSettingsApp = "system-settings-app"
+        case beeperApp = "beeper-app"
 
         public var label: String {
             switch self {
             case .messagesApp: LocalizedStrings.messagesAppName
             case .alwaysAllow: LocalizedStrings.alwaysAllowOption
             case .bypassSystemProtections: LocalizedStrings.bypassSystemProtectionsButton
+            case .chooseApps: LocalizedStrings.chooseAppsButton
+            case .systemSettingsApp: LocalizedStrings.systemSettingsAppName
+            case .beeperApp: PermissionsAppName.current
             }
         }
     }
@@ -136,12 +142,12 @@ public enum MacPermissions {
         return windows.contains { pids.contains($0.owner) }
     }
 
-    public static func askForAccessibilityAccess() {
+    public static func askForAccessibilityAccess(guideText: [String: String] = [:]) {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         if !canControl(messagesBundleID) {
             openSystemSecurityPrefs("Privacy_Accessibility")
-            guideThroughSystemSettings(for: .accessibility)
+            guideThroughSystemSettings(for: .accessibility, text: guideText)
         }
     }
 
@@ -163,14 +169,14 @@ public enum MacPermissions {
         return granted ? .authorized : .denied
     }
 
-    public static func askForFullDiskAccess() {
+    public static func askForFullDiskAccess(guideText: [String: String] = [:]) {
         openSystemSecurityPrefs("Privacy_AllFiles")
-        guideThroughSystemSettings(for: .fullDiskAccess)
+        guideThroughSystemSettings(for: .fullDiskAccess, text: guideText)
     }
 
-    private static func guideThroughSystemSettings(for permission: AuthType) {
+    private static func guideThroughSystemSettings(for permission: AuthType, text: [String: String]) {
         guard supportsPerAppControl else { return }
-        Task { @MainActor in SystemSettingsOnboarding.start(for: permission) }
+        Task { @MainActor in SystemSettingsOnboarding.start(for: permission, text: text) }
     }
 
     /// macOS won't prompt again once Automation is denied, so the user must re-enable it here.

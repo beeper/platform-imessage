@@ -24,8 +24,13 @@ public enum LocalizedStrings {
     static let chooseAppsButton = privacySettingsString("ACCESSIBILITY_ADD_CHOOSE_APPS", fallback: "Choose Apps")
     static let alwaysAllowOption = privacySettingsString("ACCESSIBILITY_DESTINATION_ALLOWED", fallback: "Always")
     static let bypassSystemProtectionsButton = privacySettingsString("FDA_ASK_BYPASS", fallback: "Bypass System Protections")
-    static let messagesAppName = Bundle(path: "/System/Applications/Messages.app")
-        .map { strings(in: $0, table: "InfoPlist", languages: systemSettingsLanguages, value: "Messages")("CFBundleDisplayName") } ?? "Messages"
+    static let messagesAppName = appName(at: "/System/Applications/Messages.app", fallback: "Messages")
+    static let systemSettingsAppName = appName(at: "/System/Applications/System Settings.app", fallback: "System Settings")
+
+    private static func appName(at path: String, fallback: String) -> String {
+        Bundle(path: path)
+            .map { strings(in: $0, table: "InfoPlist", languages: systemSettingsLanguages, value: fallback)("CFBundleDisplayName") } ?? fallback
+    }
 
     // Resolve in the languages of the app that shows the string, not this process's: the CLI/host
     // app may lack the user's language, and the user can set a per-app language.

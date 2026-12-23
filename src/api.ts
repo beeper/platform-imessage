@@ -452,7 +452,7 @@ export default class AppleiMessage implements PlatformAPI {
     },
     /** Names the setup steps mention, as macOS shows them. */
     getSetupLabels: async (): Promise<Record<NativeMacSetupLabel, string>> => {
-      const names = ['messages-app', 'always-allow', 'bypass-system-protections'] as const
+      const names = ['messages-app', 'always-allow', 'bypass-system-protections', 'choose-apps', 'system-settings-app', 'beeper-app'] as const
       const labels = await Promise.all(names.map(name => imessage.MacPermissions.getSetupLabel(name)))
       return Object.fromEntries(names.map((name, i) => [name, labels[i]])) as Record<NativeMacSetupLabel, string>
     },
@@ -460,12 +460,12 @@ export default class AppleiMessage implements PlatformAPI {
     getContactsAuthStatus: () => imessage.MacPermissions.getAuthStatus('contacts'),
     getFullDiskAccessAuthStatus: () => imessage.MacPermissions.getAuthStatus('full-disk-access'),
     getAutomationAuthStatus: () => imessage.MacPermissions.getAuthStatus('automation'),
-    askForAccessibilityAccess: () => imessage.MacPermissions.askForAccessibilityAccess(),
+    askForAccessibilityAccess: (guideText?: string) => imessage.MacPermissions.askForAccessibilityAccess(guideText),
     askForContactsAccess: () => imessage.MacPermissions.askForContactsAccess(),
-    askForFullDiskAccess: () => imessage.MacPermissions.askForFullDiskAccess(),
+    askForFullDiskAccess: (guideText?: string) => imessage.MacPermissions.askForFullDiskAccess(guideText),
     confirmUNCPrompt: () => imessage.confirmUNCPrompt(),
     disableMessagesNotifications: () => imessage.disableMessagesNotifications(),
-    startSysPrefsOnboarding: () => imessage.SystemSettingsOnboarding.start(),
+    startSysPrefsOnboarding: (guideText?: string) => imessage.SystemSettingsOnboarding.start(guideText),
     stopSysPrefsOnboarding: () => imessage.SystemSettingsOnboarding.stop(),
     isSIPEnabled: () => this.sipEnabled,
     revokeFDA: async () => {
@@ -478,15 +478,15 @@ export default class AppleiMessage implements PlatformAPI {
     },
     isNotificationsEnabledForMessages: () => imessage.isNotificationsEnabledForMessages,
     revealSettings: () => imessage.revealSettings?.(),
-  } satisfies Record<string, () => Awaitable<boolean | string | void | Record<string, string>>>
+  } satisfies Record<string, (arg?: string) => Awaitable<boolean | string | void | Record<string, string>>>
 
-  getAsset = async (_fetchOptions?: GetAssetOptions, ...[pathHex, methodName]: string[]) => {
+  getAsset = async (_fetchOptions?: GetAssetOptions, ...[pathHex, methodName, arg]: string[]) => {
     if (pathHex === 'proxied') {
       const methodNameIsValid = (name: string): name is keyof typeof this.proxiedAuthFns =>
         Object.keys(this.proxiedAuthFns).includes(name)
       if (!methodNameIsValid(methodName)) throw new Error(`Unknown proxied method name "${methodName}"`)
 
-      const result = await this.proxiedAuthFns[methodName]()
+      const result = await this.proxiedAuthFns[methodName](arg)
       const json = JSON.stringify(result)
       return json === undefined ? 'null' : json
     }
