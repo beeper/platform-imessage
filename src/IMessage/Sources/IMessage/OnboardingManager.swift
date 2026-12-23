@@ -9,13 +9,15 @@ private let log = Logger(imessageLabel: "onboarding-manager")
 @MainActor
 final class OnboardingManager {
     let permission: MacPermissions.AuthType
+    private let text: [String: String]
     private var onboardingWindow: NSWindow?
     private var pollingTimer: Timer?
     private var initialWidth: CGFloat?
     private var step: OnboardingStep?
 
-    init(permission: MacPermissions.AuthType) {
+    init(permission: MacPermissions.AuthType, text: [String: String]) {
         self.permission = permission
+        self.text = text
     }
 
     private static var sysPrefsApp: NSRunningApplication? {
@@ -56,7 +58,7 @@ final class OnboardingManager {
         let step = OnboardingStep.current(for: permission, sheetShown: !sheets.isEmpty)
         if self.step != step {
             self.step = step
-            onboardingWindow?.contentView = NSHostingView(rootView: OnboardingStepView(step: step))
+            onboardingWindow?.contentView = NSHostingView(rootView: OnboardingStepView(text: step.text(from: text)))
         }
         let authPromptShown = sheets.count > 1
         if authPromptShown || sheets.contains(where: { $0.bounds.maxY > main.bounds.maxY }) {
@@ -77,7 +79,7 @@ final class OnboardingManager {
                 backing: .buffered, defer: false
             )
 
-            onboardingWindow?.contentView = NSHostingView(rootView: OnboardingView())
+            onboardingWindow?.contentView = NSHostingView(rootView: OnboardingView(text: text))
             onboardingWindow?.isOpaque = false
             onboardingWindow?.isMovableByWindowBackground = false
             onboardingWindow?.isReleasedWhenClosed = false

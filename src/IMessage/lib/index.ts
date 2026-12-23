@@ -94,15 +94,15 @@ export declare class NativePlatformAPI {
   dispose: NativeVoidPlatformAPIMethod<'dispose'>
 }
 
-export type NativeMacSetupLabel = 'messages-app' | 'always-allow' | 'bypass-system-protections'
+export type NativeMacSetupLabel = 'messages-app' | 'always-allow' | 'bypass-system-protections' | 'choose-apps' | 'system-settings-app' | 'beeper-app'
 
 export type NativeMacPermissions = {
   getPermissionLabel: (authType: NativeMacPermissionAuthType) => Promise<string>
   getSetupLabel: (name: NativeMacSetupLabel) => Promise<string>
   getAuthStatus: (authType: NativeMacPermissionAuthType) => NativeMacPermissionAuthStatus
-  askForAccessibilityAccess: () => void
+  askForAccessibilityAccess: (guideText?: string) => void
   askForContactsAccess: () => Promise<NativeMacPermissionAuthStatus>
-  askForFullDiskAccess: () => void
+  askForFullDiskAccess: (guideText?: string) => void
   canAccessMessagesDir: () => Promise<boolean>
   validateDatabaseAccess: () => Promise<void>
   askForMessagesDirAccess: () => Promise<void>
@@ -119,7 +119,7 @@ type IMessage = {
   MacPermissions: NativeMacPermissions
 
   SystemSettingsOnboarding: {
-    start: () => void
+    start: (guideText?: string) => void
     stop: () => void
   }
 

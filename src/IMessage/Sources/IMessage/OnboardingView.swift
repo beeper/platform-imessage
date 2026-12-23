@@ -6,7 +6,7 @@ import SwiftUI
 
 private let log = Logger(imessageLabel: "permissions-app-name")
 
-private enum PermissionsAppName {
+enum PermissionsAppName {
     private struct AncestorProcess {
         let parentPID: pid_t
         let application: AncestorApplication?
@@ -216,13 +216,14 @@ struct MessageBubble: View {
     }
 }
 
-enum OnboardingStep {
-    case addApp
-    case chooseMessages
-    case alwaysAllowMessages
-    case openAppDetails
-    case openFullDiskAccess
-    case bypassSystemProtections
+enum OnboardingStep: String {
+    case addApp = "add-app"
+    case chooseMessages = "choose-messages"
+    case alwaysAllowMessages = "always-allow-messages"
+    case openAppDetails = "open-app-details"
+    case openFullDiskAccess = "open-full-disk-access"
+    case bypassSystemProtections = "bypass-system-protections"
+    case turnOnApp = "turn-on-app"
 
     static func current(for permission: MacPermissions.AuthType, sheetShown: Bool) -> Self {
         if permission == .fullDiskAccess { return sheetShown ? .bypassSystemProtections : .openFullDiskAccess }
@@ -230,7 +231,11 @@ enum OnboardingStep {
         return sheetShown ? .chooseMessages : .addApp
     }
 
-    var text: String {
+    func text(from translations: [String: String]) -> String {
+        translations[rawValue] ?? defaultText
+    }
+
+    private var defaultText: String {
         switch self {
         case .addApp: "Click + and choose \(PermissionsAppName.current)"
         case .chooseMessages: "Click \(LocalizedStrings.chooseAppsButton), then + to add \(LocalizedStrings.messagesAppName)"
@@ -238,26 +243,29 @@ enum OnboardingStep {
         case .openAppDetails: "Click ⓘ next to \(PermissionsAppName.current), then set \(LocalizedStrings.messagesAppName) to \(LocalizedStrings.alwaysAllowOption)"
         case .openFullDiskAccess: "Open \(LocalizedStrings.fullDiskAccessPermissionLabel), click + and choose \(PermissionsAppName.current)"
         case .bypassSystemProtections: "Click \(LocalizedStrings.bypassSystemProtectionsButton) so your photos and files show up too"
+        case .turnOnApp: "Turn on \(PermissionsAppName.current) in the list"
         }
     }
 }
 
 struct OnboardingStepView: View {
-    let step: OnboardingStep
+    let text: String
 
     var body: some View {
-        MessageBubble(text: step.text, tl: 16, tr: 16, bl: 8, br: 16)
+        MessageBubble(text: text, tl: 16, tr: 16, bl: 8, br: 16)
             .padding(.leading, 310)
-            .padding(.bottom, 8)
+            .padding([.bottom, .trailing], 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
     }
 }
 
 struct OnboardingView: View {
+    let text: [String: String]
+
     var body: some View {
         HStack(spacing: 0) {
             if #available(macOS 13.0, *) {
-                MessageBubble(text: "Turn on \(PermissionsAppName.current) in the list", tl: 16, tr: 16, bl: 8, br: 16)
+                MessageBubble(text: OnboardingStep.turnOnApp.text(from: text), tl: 16, tr: 16, bl: 8, br: 16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     .padding()
             } else {
