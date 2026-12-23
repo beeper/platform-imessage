@@ -1491,7 +1491,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
     }
 
-    private func sendMessageInField(_ messageField: Accessibility.Element) async throws {
+    private func sendMessageInField(_ messageField: Accessibility.Element, canPressAgain: Bool = true) async throws {
         log.debug("\(#function): focusing field and pressing return")
         try await focusMessageField(messageField) // focus is partially redundant, hitting enter without focus works too unless another text field is focused
         try keyPresser.return() // in some random cases hitting enter will not send the message (even without automation), until the message input is clicked/focused
@@ -1514,7 +1514,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     log.warning("\(#function): couldn't verify the send (attempt \(attempt)): \(error)")
                 }
 
-                guard fieldStillHasText else { return }
+                guard canPressAgain, fieldStillHasText else { return }
 
                 if attempt == 2 {
                     log.debug("\(#function): focusing and pressing enter again")
@@ -1766,7 +1766,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                 log.error("\(parts.joined(separator: " "))")
                 throw error
             }
-            try await sendMessageInField(messageField)
+            try await sendMessageInField(messageField, canPressAgain: false)
         }
     }
 
