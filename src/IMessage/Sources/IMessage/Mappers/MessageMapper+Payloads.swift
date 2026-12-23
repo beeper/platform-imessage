@@ -82,18 +82,6 @@ extension Mapper {
         let alternateIndices = (richLinkMetadata.dictionary("alternateImages")?.array("NS.objects") ?? [])
             .compactMap { ($0 as? JSONObject)?.int("richLinkImageAttachmentSubstituteIndex") }
 
-        if let tweetProps = tweetProps(
-            richLinkMetadata: richLinkMetadata,
-            payloadAttachments: payloadAttachments,
-            attachments: attachments,
-            linkURL: linkURL,
-            originalURL: originalURL
-        ) {
-            awaitsAttachments = awaitsPayloadAttachment(at: imageIndex)
-                || alternateIndices.contains(where: awaitsPayloadAttachment)
-            return tweetProps
-        }
-
         let iframeURL = relativeURL(richLinkMetadata.dictionary("video")?.dictionary("youTubeURL"))?
             .replacingOccurrences(of: "autoplay=1", with: "")
         let imageAttachment = iframeURL == nil
@@ -102,16 +90,12 @@ extension Mapper {
         guard let linkURL else {
             return MessagePatch()
         }
-        let isTweetAwaitingIcon = (isXHost(linkURL) || (originalURL.map(isXHost) ?? false))
-            && originalURL.flatMap(parseTweetURL) != nil
-            && awaitsPayloadAttachment(at: iconIndex)
         if iframeURL != nil {
             awaitsAttachments = awaitsPayloadAttachment(at: iconIndex)
         } else {
             let awaitsImage = awaitsPayloadAttachment(at: imageIndex)
             let awaitsIcon = imageAttachment?.srcURL == nil && !awaitsImage && awaitsPayloadAttachment(at: iconIndex)
-            awaitsAttachments = isTweetAwaitingIcon
-                || awaitsImage
+            awaitsAttachments = awaitsImage
                 || awaitsIcon
                 || alternateIndices.contains(where: awaitsPayloadAttachment)
         }
@@ -372,44 +356,6 @@ extension Mapper {
             return alternates
         }
         return externalVideos(from: videos) + alternates
-    }
-
-    private func tweetProps(
-        richLinkMetadata: JSONObject,
-        payloadAttachments: [PlatformSDK.Attachment],
-        attachments: [PlatformSDK.Attachment],
-        linkURL: String?,
-        originalURL: String?
-    ) -> MessagePatch? {
-        guard let linkURL,
-              isXHost(linkURL) || (originalURL.map(isXHost) ?? false),
-              let originalURL,
-              let parsedTweet = parseTweetURL(originalURL),
-              let iconIndex = richLinkMetadata.dictionary("icon")?.int("richLinkImageAttachmentSubstituteIndex"),
-              let imgURL = availablePayloadAttachment(payloadAttachments, at: iconIndex)?.srcURL else {
-            return nil
-        }
-        let imageIndex = richLinkMetadata.dictionary("image")?.int("richLinkImageAttachmentSubstituteIndex")
-        var tweetAttachments = availablePayloadAttachment(payloadAttachments, at: imageIndex).map { [$0] } ?? []
-        tweetAttachments.append(contentsOf: attachments)
-        let text = unquote(richLinkMetadata.string("summary") ?? "")
-        guard !tweetAttachments.isEmpty || !text.isEmpty else {
-            return nil
-        }
-        let user = PlatformSDK.Tweet.User(
-            imgURL: imgURL,
-            name: richLinkMetadata.string("title")?.components(separatedBy: " on ").first ?? "",
-            username: parsedTweet.username
-        )
-        return MessagePatch(tweets: [
-            PlatformSDK.Tweet(
-                id: parsedTweet.tweetID,
-                user: user,
-                text: text,
-                url: linkURL,
-                attachments: tweetAttachments
-            ),
-        ])
     }
 
     private func findMyLocation(from urlValue: Any?) -> FindMyLocation? {
