@@ -637,8 +637,8 @@ extension EventWatcher {
                 continue
             }
 
-            let isErrored = row.error != 0
-            let isSent = row.isSent != 0
+            let isErrored = row.error != 0 && !row.hasOutgoingReceipt
+            let isSent = row.isSent != 0 || row.hasOutgoingReceipt
             let isExpired = now.timeIntervalSince(candidate.firstSeen) >= pendingSendStatusTimeout
             guard isErrored != candidate.isErrored || isSent != candidate.isSent || isExpired else {
                 continue
@@ -826,7 +826,8 @@ extension EventWatcher {
         let since = Int64((now.timeIntervalSinceReferenceDate - pendingSendStatusTimeout) * 1_000_000_000)
         let recentRowIDs = try db.sentMessageIDs(since: try db.lastMessageRowID() - maxPendingSendStatusCandidates).map(\.rowID)
         for row in try db.mappedMessageRows(rowIDs: recentRowIDs).reversed()
-            where row.isOutgoingSendCandidate && row.isSent == 0 && row.error == 0 && pendingSendStatusCandidates[row.rowID] == nil {
+            where row.isOutgoingSendCandidate && !row.hasOutgoingReceipt && row.isSent == 0
+                && row.error == 0 && pendingSendStatusCandidates[row.rowID] == nil {
             guard let chatGUID = row.threadID, let date = row.date, Int64(date) > since else {
                 continue
             }
@@ -850,6 +851,7 @@ extension EventWatcher {
         for change in changes where change.isNew && pendingSendStatusCandidates[change.rowID] == nil {
             guard let row = messageRowsByRowID[change.rowID],
                   row.isOutgoingSendCandidate,
+                  !row.hasOutgoingReceipt,
                   row.isSent == 0 || row.error != 0 else {
                 continue
             }
