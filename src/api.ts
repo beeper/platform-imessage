@@ -9,7 +9,7 @@ import { APP_BUNDLE_ID } from './constants'
 import { IS_BIG_SUR_OR_UP, MIN_MACOS_VERSION_ERROR, REQUIRES_FULL_DISK_ACCESS } from './common-constants'
 import { csrStatus } from './csr'
 import { shellExec } from './util'
-import imessage, { type NativeMacPermissionAuthType, type NativePlatformAPI } from './IMessage/lib'
+import imessage, { type NativeMacPermissionAuthType, type NativeMacSetupLabel, type NativePlatformAPI } from './IMessage/lib'
 import { makeJSONPersistence, Persistence, ThreadArchivalState } from './persistence'
 import { appleDateToMillisSinceEpoch, makeAppleDate } from './time'
 import { parseSwiftMessageAPIJSON, reviveSwiftMessageAPIValue } from './swift-json'
@@ -449,6 +449,12 @@ export default class AppleiMessage implements PlatformAPI {
       const types = ['accessibility', 'contacts', 'full-disk-access', 'automation'] as const
       const labels = await Promise.all(types.map(type => imessage.MacPermissions.getPermissionLabel(type)))
       return Object.fromEntries(types.map((type, i) => [type, labels[i]])) as Record<NativeMacPermissionAuthType, string>
+    },
+    /** Names the setup steps mention, as macOS shows them. */
+    getSetupLabels: async (): Promise<Record<NativeMacSetupLabel, string>> => {
+      const names = ['messages-app', 'always-allow', 'bypass-system-protections'] as const
+      const labels = await Promise.all(names.map(name => imessage.MacPermissions.getSetupLabel(name)))
+      return Object.fromEntries(names.map((name, i) => [name, labels[i]])) as Record<NativeMacSetupLabel, string>
     },
     getAccessibilityAuthStatus: () => imessage.MacPermissions.getAuthStatus('accessibility'),
     getContactsAuthStatus: () => imessage.MacPermissions.getAuthStatus('contacts'),

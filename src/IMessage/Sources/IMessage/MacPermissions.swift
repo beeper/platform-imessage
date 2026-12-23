@@ -20,7 +20,7 @@ public enum MacPermissionAuthStatus: String, Sendable {
 
 struct MessagesControlPermissionError: Error, CustomStringConvertible {
     let description = AXIsProcessTrusted()
-        ? "Beeper isn't allowed to control Messages"
+        ? "Beeper isn't allowed to control \(LocalizedStrings.messagesAppName)"
         : "Beeper does not have \(LocalizedStrings.accessibilityPermissionLabel) permission"
 }
 
@@ -52,6 +52,21 @@ public enum MacPermissions {
             case .contacts: LocalizedStrings.contactsPermissionLabel
             case .fullDiskAccess: LocalizedStrings.fullDiskAccessPermissionLabel
             case .automation: LocalizedStrings.automationPermissionLabel
+            }
+        }
+    }
+
+    /// Names the setup steps mention, as macOS shows them.
+    public enum SetupLabel: String {
+        case messagesApp = "messages-app"
+        case alwaysAllow = "always-allow"
+        case bypassSystemProtections = "bypass-system-protections"
+
+        public var label: String {
+            switch self {
+            case .messagesApp: LocalizedStrings.messagesAppName
+            case .alwaysAllow: LocalizedStrings.alwaysAllowOption
+            case .bypassSystemProtections: LocalizedStrings.bypassSystemProtectionsButton
             }
         }
     }
