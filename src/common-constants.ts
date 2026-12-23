@@ -20,7 +20,7 @@ export const supportedReactions = {
   question: { title: 'Question', render: '❓', imgURL: tapbackGraphicURL('question.png') },
 } as const satisfies Record<string, SupportedReaction>
 
-const [DARWIN_MAJOR_VERSON] = os.release().split('.').map(Number)
+const [DARWIN_MAJOR_VERSON, DARWIN_MINOR_VERSION] = os.release().split('.').map(Number)
 
 export const MIN_MACOS_VERSION_ERROR = 'iMessage requires macOS Big Sur or later'
 export const IS_BIG_SUR_OR_UP = DARWIN_MAJOR_VERSON >= 20
@@ -30,3 +30,4 @@ export const IS_SEQUOIA_OR_UP = DARWIN_MAJOR_VERSON >= 24
 export const IS_TAHOE_OR_UP = DARWIN_MAJOR_VERSON >= 25
 // macOS 26 uses Darwin 25. Newer macOS releases require Full Disk Access.
 export const REQUIRES_FULL_DISK_ACCESS = DARWIN_MAJOR_VERSON > 25
+export const SUPPORTS_PER_APP_CONTROL = DARWIN_MAJOR_VERSON > 27 || (DARWIN_MAJOR_VERSON === 27 && DARWIN_MINOR_VERSION >= 3)

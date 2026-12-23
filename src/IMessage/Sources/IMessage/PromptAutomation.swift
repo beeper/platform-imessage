@@ -14,11 +14,14 @@ import IMessageCore
 private let log = Logger(imessageLabel: "prompt-automation")
 
 enum PromptAutomation {
+    private static let userNotificationCenterBundleID = "com.apple.UserNotificationCenter"
+
     static func confirmUNCPrompt() throws {
         log.debug("confirmUNCPrompt")
+        guard MacPermissions.canControl(userNotificationCenterBundleID) else { return }
         try retry(withTimeout: 2.5, interval: 0.05) { () throws in
             log.debug("confirmUNCPrompt attempt")
-            guard let uncApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.UserNotificationCenter").first else {
+            guard let uncApp = NSRunningApplication.runningApplications(withBundleIdentifier: userNotificationCenterBundleID).first else {
                 throw ErrorMessage("unc app not found")
             }
             let appElement = Accessibility.Element(pid: uncApp.processIdentifier)

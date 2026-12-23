@@ -216,6 +216,43 @@ struct MessageBubble: View {
     }
 }
 
+enum OnboardingStep {
+    case addApp
+    case chooseMessages
+    case alwaysAllowMessages
+    case openAppDetails
+    case openFullDiskAccess
+    case bypassSystemProtections
+
+    static func current(for permission: MacPermissions.AuthType, sheetShown: Bool) -> Self {
+        if permission == .fullDiskAccess { return sheetShown ? .bypassSystemProtections : .openFullDiskAccess }
+        if AXIsProcessTrusted() { return sheetShown ? .alwaysAllowMessages : .openAppDetails }
+        return sheetShown ? .chooseMessages : .addApp
+    }
+
+    var text: String {
+        switch self {
+        case .addApp: "Click + and choose \(PermissionsAppName.current)"
+        case .chooseMessages: "Click \(LocalizedStrings.chooseAppsButton), then + to add Messages"
+        case .alwaysAllowMessages: "Set Messages to \(LocalizedStrings.alwaysAllowOption)"
+        case .openAppDetails: "Click ⓘ next to \(PermissionsAppName.current), then set Messages to \(LocalizedStrings.alwaysAllowOption)"
+        case .openFullDiskAccess: "Open \(LocalizedStrings.fullDiskAccessPermissionLabel), click + and choose \(PermissionsAppName.current)"
+        case .bypassSystemProtections: "Click \(LocalizedStrings.bypassSystemProtectionsButton) so your photos and files show up too"
+        }
+    }
+}
+
+struct OnboardingStepView: View {
+    let step: OnboardingStep
+
+    var body: some View {
+        MessageBubble(text: step.text, tl: 16, tr: 16, bl: 8, br: 16)
+            .padding(.leading, 310)
+            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+    }
+}
+
 struct OnboardingView: View {
     var body: some View {
         HStack(spacing: 0) {

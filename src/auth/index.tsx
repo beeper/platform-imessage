@@ -6,7 +6,7 @@ import { AuthProps, texts } from '@textshq/platform-sdk'
 import type PAPI from '../api'
 import type { NativeMacPermissionAuthStatus, NativeMacPermissionAuthType } from '../IMessage/lib'
 
-import { BINARIES_DIR_PATH, IS_BIG_SUR_OR_UP, IS_VENTURA_OR_UP, MIN_MACOS_VERSION_ERROR, REQUIRES_FULL_DISK_ACCESS } from '../common-constants'
+import { BINARIES_DIR_PATH, IS_BIG_SUR_OR_UP, IS_VENTURA_OR_UP, MIN_MACOS_VERSION_ERROR, REQUIRES_FULL_DISK_ACCESS, SUPPORTS_PER_APP_CONTROL } from '../common-constants'
 import useAsync from './use-async'
 
 const sleep = (ms: number) => new Promise(resolve => { setTimeout(resolve, ms) })
@@ -222,6 +222,7 @@ const ChecklistPage: React.FC<Props> = props => {
   }
 
   const authorizeAX = () => {
+    if (SUPPORTS_PER_APP_CONTROL && !axAuthorized) return callProxiedFn<void>('askForAccessibilityAccess')
     openAXPrefs()
     if (!axAuthorized) callProxiedFn('startSysPrefsOnboarding')
   }
@@ -240,8 +241,10 @@ const ChecklistPage: React.FC<Props> = props => {
       completed: axAuthorized ?? false,
       action: authorizeAX,
       info: 'To connect with iMessage, Beeper briefly takes control of the Messages app when necessary.',
-      subtitle: 'Also used to guide setup automatically.',
-      more: <div onClick={openAXPrefs}>Try adding {appName} manually by clicking the + button and selecting it from your Applications folder &rarr;</div>,
+      subtitle: SUPPORTS_PER_APP_CONTROL ? 'Beeper only needs to control Messages.' : 'Also used to guide setup automatically.',
+      more: SUPPORTS_PER_APP_CONTROL
+        ? <div onClick={authorizeAX}>Try clicking the + button to add {appName}, then choosing Messages and setting it to Always &rarr;</div>
+        : <div onClick={openAXPrefs}>Try adding {appName} manually by clicking the + button and selecting it from your Applications folder &rarr;</div>,
       showMore,
     },
     {
@@ -261,7 +264,9 @@ const ChecklistPage: React.FC<Props> = props => {
       info: REQUIRES_FULL_DISK_ACCESS
         ? 'Beeper needs Full Disk Access to read Messages data and attachments.'
         : 'To connect with iMessage, Beeper needs to be able to read your messages.',
-      more: <div onClick={authorizeFullDiskAccess}>Try granting Full Disk Access to {appName} in {sysPrefsAppName} &rarr;</div>,
+      more: SUPPORTS_PER_APP_CONTROL
+        ? <div onClick={authorizeFullDiskAccess}>Try clicking the + button to add {appName} to Full Disk Access, then choosing Bypass System Protections &rarr;</div>
+        : <div onClick={authorizeFullDiskAccess}>Try granting Full Disk Access to {appName} in {sysPrefsAppName} &rarr;</div>,
       showMore,
     },
     {

@@ -21,6 +21,9 @@ public enum LocalizedStrings {
     /// kTCCServiceSystemPolicyAllFiles
     public static let fullDiskAccessPermissionLabel = privacySettingsString("ALL_FILES", fallback: "Full Disk Access")
     public static let automationPermissionLabel = privacySettingsString("AUTOMATION", fallback: "Automation")
+    static let chooseAppsButton = privacySettingsString("ACCESSIBILITY_ADD_CHOOSE_APPS", fallback: "Choose Apps")
+    static let alwaysAllowOption = privacySettingsString("ACCESSIBILITY_DESTINATION_ALLOWED", fallback: "Always")
+    static let bypassSystemProtectionsButton = privacySettingsString("FDA_ASK_BYPASS", fallback: "Bypass System Protections")
 
     // Resolve in the languages of the app that shows the string, not this process's: the CLI/host
     // app may lack the user's language, and the user can set a per-app language.

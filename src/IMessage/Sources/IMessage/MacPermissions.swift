@@ -6,8 +6,10 @@ import Foundation
 import IMDatabase
 import IMessageCore
 import Logging
+import WindowControl
 
 private let log = Logger(imessageLabel: "mac-permissions")
+private let accessibilityPromptBundleID = "com.apple.accessibility.universalAccessAuthWarn"
 
 public enum MacPermissionAuthStatus: String, Sendable {
     case authorized
@@ -20,6 +22,10 @@ public enum MacPermissions {
     private static let accessManager = MessagesAccessManager()
     private static let lastFullDiskAccessFailure = Protected<String?>()
     private static let promptedForMissingAccessibility = Protected(false)
+    private static let targetBundleIdentifierOption = dlsym(dlopen(nil, RTLD_NOW), "kAXTrustedCheckOptionTargetBundleIdentifier")
+        .map { $0.assumingMemoryBound(to: CFString.self).pointee as String }
+
+    static var supportsPerAppControl: Bool { targetBundleIdentifierOption != nil }
 
     public static var requiresFullDiskAccess: Bool {
         if #available(macOS 27, *) { return true }
@@ -46,7 +52,7 @@ public enum MacPermissions {
     public static func getAuthStatus(_ type: AuthType) -> MacPermissionAuthStatus {
         switch type {
         case .accessibility:
-            return AXIsProcessTrusted() ? .authorized : .denied
+            return canControl(messagesBundleID) ? .authorized : .denied
         case .contacts:
             return contactsAuthStatus()
         case .fullDiskAccess:
@@ -56,7 +62,13 @@ public enum MacPermissions {
         }
     }
 
-    static func isAccessibilityTrustedPromptingOncePerLoss() -> Bool {
+    static func canControl(_ bundleID: String, prompting: Bool = false) -> Bool {
+        var options: [String: Any] = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompting]
+        if let targetBundleIdentifierOption { options[targetBundleIdentifierOption] = bundleID }
+        return AXIsProcessTrustedWithOptions(options as CFDictionary)
+    }
+
+    static func isAccessibilityTrustedPromptingOncePerLoss() async -> Bool {
         guard AXIsProcessTrusted() else {
             let shouldPrompt = promptedForMissingAccessibility.withLock { prompted in
                 let shouldPrompt = !prompted
@@ -71,13 +83,34 @@ public enum MacPermissions {
             return false
         }
         promptedForMissingAccessibility.withLock { $0 = false }
-        return true
+        if canControl(messagesBundleID) { return true }
+        return await askToControlMessages()
+    }
+
+    private static func askToControlMessages() async -> Bool {
+        log.warning("Messages isn't set to Always, asking macOS to prompt")
+        _ = canControl(messagesBundleID, prompting: true)
+        try? await retry(withTimeout: 1, interval: 0.1) {
+            guard isAccessibilityPromptVisible else { throw ErrorMessage("prompt not visible yet") }
+        }
+        try? await retry(withTimeout: 30, interval: 0.25) {
+            guard !isAccessibilityPromptVisible else { throw ErrorMessage("prompt not answered yet") }
+        }
+        return canControl(messagesBundleID)
+    }
+
+    private static var isAccessibilityPromptVisible: Bool {
+        let pids = NSRunningApplication.runningApplications(withBundleIdentifier: accessibilityPromptBundleID).map(\.processIdentifier)
+        guard !pids.isEmpty, let windows = try? Window.listDescriptions(.onScreen, excludeDesktopElements: true) else { return false }
+        return windows.contains { pids.contains($0.owner) }
     }
 
     public static func askForAccessibilityAccess() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        if !AXIsProcessTrustedWithOptions(options) {
+        _ = AXIsProcessTrustedWithOptions(options)
+        if !canControl(messagesBundleID) {
             openSystemSecurityPrefs("Privacy_Accessibility")
+            guideThroughSystemSettings(for: .accessibility)
         }
     }
 
@@ -101,6 +134,12 @@ public enum MacPermissions {
 
     public static func askForFullDiskAccess() {
         openSystemSecurityPrefs("Privacy_AllFiles")
+        guideThroughSystemSettings(for: .fullDiskAccess)
+    }
+
+    private static func guideThroughSystemSettings(for permission: AuthType) {
+        guard supportsPerAppControl else { return }
+        Task { @MainActor in SystemSettingsOnboarding.start(for: permission) }
     }
 
     /// macOS won't prompt again once Automation is denied, so the user must re-enable it here.

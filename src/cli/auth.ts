@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { PlatformAPI } from '@textshq/platform-sdk'
 
 import type { NativeMacPermissionAuthStatus, NativeMacPermissionAuthType } from '../IMessage/lib'
-import { REQUIRES_FULL_DISK_ACCESS } from '../common-constants'
+import { REQUIRES_FULL_DISK_ACCESS, SUPPORTS_PER_APP_CONTROL } from '../common-constants'
 
 type AuthApi = Pick<PlatformAPI, 'getAsset'>
 
@@ -30,6 +30,7 @@ type CliAuthorizationStatus = {
 }
 
 type ProxiedAuthMethod =
+  | 'askForAccessibilityAccess'
   | 'askForAutomationAccess'
   | 'askForContactsAccess'
   | 'askForFullDiskAccess'
@@ -224,8 +225,12 @@ const openSystemSecurityPrefs = (prefPath: string) =>
 // Security → Accessibility directly and let the Swift onboarding helper nudge
 // the user through toggling the app.
 async function authorizeAccessibility(deps: Deps) {
-  openSystemSecurityPrefs('Privacy_Accessibility')
-  void callProxied<void>(deps, 'startSysPrefsOnboarding').catch(() => undefined)
+  if (SUPPORTS_PER_APP_CONTROL) {
+    await callProxied<void>(deps, 'askForAccessibilityAccess')
+  } else {
+    openSystemSecurityPrefs('Privacy_Accessibility')
+    void callProxied<void>(deps, 'startSysPrefsOnboarding').catch(() => undefined)
+  }
   try {
     await pollForAuthorization(deps, 'accessibility')
   } finally {
