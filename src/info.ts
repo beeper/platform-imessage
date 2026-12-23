@@ -75,7 +75,6 @@ const info: PlatformInfo = {
         if (IS_MONTEREY_OR_UP) return "Reacting to some types of messages isn't supported."
         return "On macOS Big Sur, reacting/replying to non-text messages isn't supported. We recommend updating to the latest macOS."
       })()],
-      'Your iMessage chats won’t be synced to your other devices.',
     ],
     getUnknownParticipant(participantID: string): Participant | undefined {
       if (!participantID) return
