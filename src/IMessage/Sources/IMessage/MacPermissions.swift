@@ -28,6 +28,8 @@ public enum MacPermissions {
     private static let accessManager = MessagesAccessManager()
     private static let lastFullDiskAccessFailure = Protected<String?>()
     private static let promptedForMissingAccessibility = Protected(false)
+    private static let promptedForMessagesControl = Protected(false)
+    private static let promptWait = Protected<Task<Void, Never>?>()
     private static let targetBundleIdentifierOption = dlsym(dlopen(nil, RTLD_NOW), "kAXTrustedCheckOptionTargetBundleIdentifier")
         .map { $0.assumingMemoryBound(to: CFString.self).pointee as String }
 
@@ -89,16 +91,30 @@ public enum MacPermissions {
             return false
         }
         promptedForMissingAccessibility.withLock { $0 = false }
-        if canControl(messagesBundleID) { return true }
-        return await askToControlMessages()
+        guard !canControl(messagesBundleID) else {
+            promptedForMessagesControl.withLock { $0 = false }
+            return true
+        }
+        let shouldPrompt = promptedForMessagesControl.withLock { prompted in
+            let shouldPrompt = !prompted
+            prompted = true
+            return shouldPrompt
+        }
+        if shouldPrompt {
+            log.warning("Messages isn't set to Always, asking macOS to prompt")
+            _ = canControl(messagesBundleID, prompting: true)
+        }
+        let wait = Task {
+            if shouldPrompt { await waitForAccessibilityPrompt(visible: true, timeout: 1) }
+            await waitForAccessibilityPrompt(visible: false, timeout: 30)
+        }
+        promptWait.withLock { $0 = wait }
+        await wait.value
+        return canControl(messagesBundleID)
     }
 
-    private static func askToControlMessages() async -> Bool {
-        log.warning("Messages isn't set to Always, asking macOS to prompt")
-        _ = canControl(messagesBundleID, prompting: true)
-        await waitForAccessibilityPrompt(visible: true, timeout: 1)
-        await waitForAccessibilityPrompt(visible: false, timeout: 30)
-        return canControl(messagesBundleID)
+    static func stopWaitingForPrompt() {
+        promptWait.withLock { $0?.cancel() }
     }
 
     private static func waitForAccessibilityPrompt(visible: Bool, timeout: TimeInterval) async {

@@ -86,8 +86,7 @@ actor MessagesControllerCoordinator<Controller: AnyObject> {
         // Finish construction and disposal even if the caller is cancelled.
         // Publish this task before suspending so replacements wait for cleanup.
         let disposal = Task {
-            if let pendingController {
-                let created = try await pendingController.value
+            if let created = try? await pendingController?.value {
                 try await disposeController(created)
             }
 
