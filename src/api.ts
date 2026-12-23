@@ -47,6 +47,15 @@ const ensureFullDiskAccess = (caller: 'getCurrentUser' | 'login') => {
   }
 }
 
+const withPermissionErrorCode = async <T>(call: Promise<T>): Promise<T> => {
+  try {
+    return await call
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'MessagesControlPermissionError') Object.assign(error, { errorCode: error.code })
+    throw error
+  }
+}
+
 const isArchived = (thread: BeeperThread) => {
   const archivedUpToOrder = thread.extra?.isArchivedUpToOrder
   if (thread.isPinned || !archivedUpToOrder) return false
@@ -256,7 +265,7 @@ export default class AppleiMessage implements PlatformAPI {
 
   createThread = async (userIDs: string[], title?: string, message?: string) => {
     const swiftAPI = this.swiftPlatformAPI!
-    const result = parseSwiftMessageAPIJSON<Thread | boolean>(await swiftAPI.createThread(userIDs, title, message))
+    const result = parseSwiftMessageAPIJSON<Thread | boolean>(await withPermissionErrorCode(swiftAPI.createThread(userIDs, title, message)))
     return typeof result === 'object' ? this.applyPersistedThreadState(result) : result
   }
 
@@ -358,7 +367,7 @@ export default class AppleiMessage implements PlatformAPI {
   }
 
   sendMessage = (hashedThreadID: ThreadID, content: MessageContent, options: MessageSendOptions = {}): Promise<boolean | Message[]> => {
-    const send = this.trackPendingWrite(hashedThreadID, this.sendMessageNow(hashedThreadID, content, options))
+    const send = this.trackPendingWrite(hashedThreadID, withPermissionErrorCode(this.sendMessageNow(hashedThreadID, content, options)))
     this.pendingSends.add(send)
     return send
   }
