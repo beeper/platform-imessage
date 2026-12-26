@@ -593,16 +593,19 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
             // this task doesn't run on the thread with the run loop
             let eventsTask = Task.detached { [weak self] in
+                func appStatus(_ app: NSRunningApplication) -> String {
+                    "finishedLaunching=\(app.isFinishedLaunching), active=\(app.isActive), hidden=\(app.isHidden), terminated=\(app.isTerminated)"
+                }
+
                 func debuggingStatus() -> String {
                     guard let self else { return "<controller deallocated>" }
                     guard !self.isDisposed.read(), !self.app.isTerminated else { return "<disposed or terminated>" }
-                    let app = self.app
 
                     do {
                         guard let window = self.elements.getMainWindow() else { return "<no main window>" }
                         let frame = try window.frame()
                         let position = try window.position()
-                        return "finishedLaunching=\(app.isFinishedLaunching), active=\(app.isActive), hidden=\(app.isHidden), terminated=\(app.isTerminated), AXframe=\(frame), AXpos=\(position)"
+                        return "\(appStatus(self.app)), AXframe=\(frame), AXpos=\(position)"
                     } catch {
                         return "<failed to query: \(error)>"
                     }
@@ -626,7 +629,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                     case .anyObservedWindowMoved: printLifecycle(event: "WINDOW moved")
                     case .anyObservedWindowResized: printLifecycle(event: "WINDOW resized")
                     case .focusedUIElementChanged:
-                        printLifecycle(event: "FOCUSED UI ELEMENT changed")
+                        lifecycleLog.info("@@ AX: FOCUSED UI ELEMENT changed [\(appStatus(self.app))]")
                         #if DEBUG
                         var focusedDescription = ""
                         try? self.elements.app.focusedElement().dumpXML(to: &focusedDescription, shallow: true)
@@ -1986,6 +1989,8 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
 
         let deepLink = try MessagesDeepLink(threadID: threadID, body: nil)
+
+        guard !elements.windowsAreHiddenFromAccessibility else { return }
 
         guard await isValid else {
             #if DEBUG

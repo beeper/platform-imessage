@@ -478,8 +478,12 @@ final class MessagesAppElements {
             // after a window is moved to the new space, AX doesn't list the window in appWindows or children
             let (windows, mainWindow, focusedWindow) = (try? app.fetchOptional(\.appWindows, \.appMainWindow, \.appFocusedWindow)) ?? (nil, nil, nil)
             var seen = Set<Accessibility.Element>()
-            return ((windows ?? []) + [mainWindow, focusedWindow].compactMap { $0 }).filter { seen.insert($0).inserted }
+            return ((windows ?? []) + [mainWindow, focusedWindow].compactMap { $0 }).filter { $0 != app && seen.insert($0).inserted }
         }
+    }
+
+    var windowsAreHiddenFromAccessibility: Bool {
+        (try? app.appWindows().contains(app)) == true
     }
 
     static func getSectionObjects(window: Accessibility.Element) throws -> LazyMapCollection<LazyFilterSequence<LazyMapSequence<LazySequence<[[String: CFTypeRef]]>.Elements, Accessibility.Element?>>, Accessibility.Element> {
