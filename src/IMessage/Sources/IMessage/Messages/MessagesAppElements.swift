@@ -836,8 +836,9 @@ final class MessagesAppElements {
             let table = try popover.recursiveChildren().lazy.first(where: { (try? $0.role()) == Accessibility.Role.table })
                 .orThrow(ErrorMessage("couldn't find table view containing emoji results"))
             let rows = try table.rows()
-            guard rows.count == 1,
-                  let result = rows[0].recursiveChildren().lazy.filter({ (try? $0.role()) == Accessibility.Role.unknown }).dropFirst(search.position).first,
+            guard rows.count == 1 else { return nil }
+            guard isTahoeOrUp else { return rows[0] }
+            guard let result = rows[0].recursiveChildren().lazy.filter({ (try? $0.role()) == Accessibility.Role.unknown }).dropFirst(search.position).first,
                   (try? result.localizedDescription()).map(search.matches) == true
             else { return nil }
             return result
