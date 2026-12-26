@@ -818,11 +818,37 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
     }
 
+    private func waitForCharacterPickerPopoverToClose(searchField: Accessibility.Element) async throws {
+        let popover = try? searchField.parent()
+        let deadline = Date().addingTimeInterval(0.5)
+        while isCharacterPickerPopoverOpen(popover: popover) {
+            try Task.checkCancellation()
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return }
+            try await Task.sleep(forTimeInterval: min(0.05, remaining))
+        }
+    }
+
     private func closeReactionPickers(searchField: Accessibility.Element? = nil) async {
         if let openSearchField = searchField ?? elements.focusedCharacterPickerSearchField {
             await closeCharacterPickerPopover(searchField: openSearchField)
         }
         await closeTapbackPicker()
+    }
+
+    private func closeLingeringReactionPickers(before action: String) async {
+        if let searchField = elements.focusedCharacterPickerSearchField {
+            log.notice("Closing lingering emoji picker popover before \(action)")
+            await closeReactionPickers(searchField: searchField)
+        } else if await isTapbackPickerOpen() {
+            if let searchField = await elements.openCharacterPickerSearchField {
+                log.notice("Closing lingering emoji picker popover before \(action)")
+                await closeReactionPickers(searchField: searchField)
+            } else {
+                log.notice("Closing lingering tapback picker overlay before \(action)")
+                await closeTapbackPicker()
+            }
+        }
     }
 
     func closeReactionPickersIfOpen() async {
@@ -955,13 +981,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         if !messageCell.overlay {
             _ = try? await closeReplyTranscriptView()
         }
-        if let searchField = elements.focusedCharacterPickerSearchField {
-            log.notice("Closing lingering emoji picker popover before selecting message cell")
-            await closeReactionPickers(searchField: searchField)
-        } else if await isTapbackPickerOpen() {
-            log.notice("Closing lingering tapback picker overlay before selecting message cell")
-            await closeTapbackPicker()
-        }
+        await closeLingeringReactionPickers(before: "selecting message cell")
 
         func currentMessageCell() async throws -> (cell: Accessibility.Element?, transcript: Accessibility.Element) {
             if messageCell.overlay {
@@ -1116,6 +1136,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                                 try keyPresser.return() // always select default skin tone
                             }
                         }
+                        try await waitForCharacterPickerPopoverToClose(searchField: searchField)
                     } else {
                         try await openReactionPicker(messageCell: $0)
                         let btn = try await { () async throws -> Accessibility.Element in
@@ -1148,12 +1169,12 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                                 }
                             }
                         }
+                        await closeTapbackPicker()
                     }
                 } catch {
                     await closeReactionPickers(searchField: openedSearchField)
                     throw error
                 }
-                await closeTapbackPicker()
             }
         }
     }
@@ -1655,6 +1676,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                 return
             }
 
+            await closeLingeringReactionPickers(before: "sending message")
             if quotedMessage == nil { try? await closeReplyTranscriptViewAndWait() } // needed even when opening deep link
 
             try await withActivation(openBefore: deepLink, threadID: threadID) {
