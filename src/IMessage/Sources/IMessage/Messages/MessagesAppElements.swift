@@ -829,19 +829,76 @@ final class MessagesAppElements {
         }
     }
 
-    func characterPickerSearchResult(_ search: CharacterPickerSearch) async throws -> Accessibility.Element {
-        try await find("characterPickerSearchResult") {
-            let popover = try await characterPickerPopover
-            // the CPKCharactersTableView within NSScrollView (within _NSPopoverWindow)
-            let table = try popover.recursiveChildren().lazy.first(where: { (try? $0.role()) == Accessibility.Role.table })
-                .orThrow(ErrorMessage("couldn't find table view containing emoji results"))
-            let rows = try table.rows()
-            guard rows.count == 1,
-                  let result = rows[0].recursiveChildren().lazy.filter({ (try? $0.role()) == Accessibility.Role.unknown }).dropFirst(search.position).first,
-                  (try? result.localizedDescription()).map(search.matches) == true
-            else { return nil }
-            return result
+    static let characterPickerColumnsPerRow = 6
+    private static let characterPickerMinFirstRowHeight: CGFloat = 36
+    private static let characterPickerRowPitch: CGFloat = 48
+
+    private func characterPickerTable(for searchField: Accessibility.Element) async throws -> Accessibility.Element {
+        let popover: Accessibility.Element
+        if let parent = try? searchField.parent(), CharacterPickerPopover.isPopover(parent) {
+            popover = parent
+        } else {
+            popover = try await characterPickerPopover
         }
+        return try popover.recursiveChildren().lazy.first(where: { (try? $0.role()) == Accessibility.Role.table })
+            .orThrow(ErrorMessage("couldn't find table view containing emoji results"))
+    }
+
+    func characterPickerTableRowCount(for searchField: Accessibility.Element) async throws -> Int {
+        try await characterPickerTable(for: searchField).rows().count
+    }
+
+    func characterPickerSearchResult(_ search: CharacterPickerSearch, searchField: Accessibility.Element) async throws -> Accessibility.Element {
+        try await find("characterPickerSearchResult") {
+            let table = try await characterPickerTable(for: searchField)
+            let rows = try table.rows()
+            guard rows.count == 1 else { return nil }
+            var unknowns = rows[0].recursiveChildren().lazy
+                .filter { (try? $0.role()) == Accessibility.Role.unknown }
+                .makeIterator()
+            if let first = unknowns.next() {
+                var result: Accessibility.Element? = first
+                for _ in 0..<search.position {
+                    result = unknowns.next()
+                    if result == nil { break }
+                }
+                guard let result,
+                      (try? result.localizedDescription()).map(search.matches) == true
+                else { return nil }
+                return result
+            }
+            guard !isTahoeOrUp else { return nil }
+            let extraRows = search.position / Self.characterPickerColumnsPerRow
+            let minHeight = Self.characterPickerMinFirstRowHeight + CGFloat(extraRows) * Self.characterPickerRowPitch
+            guard let cell = try? rows[0].children().first,
+                  let height = try? cell.frame().height,
+                  height >= minHeight
+            else { return nil }
+            return cell
+        }
+    }
+
+    func describeCharacterPickerSearchFailure(_ search: CharacterPickerSearch, searchField: Accessibility.Element) async -> String {
+        let fieldMatchesQuery = ((try? searchField.value()) as? String) == search.query
+        guard let table = try? await characterPickerTable(for: searchField),
+              let rows = try? table.rows()
+        else {
+            return "fieldMatchesQuery=\(fieldMatchesQuery) table=missing"
+        }
+        guard let firstRow = rows.first else {
+            return "fieldMatchesQuery=\(fieldMatchesQuery) rows=0"
+        }
+        let firstCell = try? firstRow.children().first
+        let cellHeight = firstCell.flatMap { try? $0.frame().height }.map { "\(Int($0))" } ?? "?"
+        var unknownCount = 0
+        var positionMatched = false
+        for element in firstRow.recursiveChildren() where (try? element.role()) == Accessibility.Role.unknown {
+            if unknownCount == search.position {
+                positionMatched = (try? element.localizedDescription()).map(search.matches) == true
+            }
+            unknownCount += 1
+        }
+        return "fieldMatchesQuery=\(fieldMatchesQuery) rows=\(rows.count) cellHeight=\(cellHeight) unknownCount=\(unknownCount) positionMatched=\(positionMatched)"
     }
 
     private func unfocusedCharacterPickerPopover() async throws -> Accessibility.Element? {

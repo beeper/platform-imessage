@@ -818,6 +818,20 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
     }
 
+    private func clearStaleCharacterPickerSearch(searchField: Accessibility.Element) async throws {
+        let hadQuery = ((try? searchField.value()) as? String)?.isEmpty == false
+        if hadQuery {
+            try searchField.value(assign: "")
+        } else if (try? await elements.characterPickerTableRowCount(for: searchField)) != 1 {
+            return
+        }
+        try await retry(withTimeout: 1.0, interval: 0.05) { () async throws in
+            guard try await elements.characterPickerTableRowCount(for: searchField) != 1 else {
+                throw ErrorMessage("emoji picker still showing previous search")
+            }
+        }
+    }
+
     private func waitForCharacterPickerPopoverToClose(searchField: Accessibility.Element) async throws {
         let popover = try? searchField.parent()
         let deadline = Date().addingTimeInterval(0.5)
@@ -1109,20 +1123,25 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             throw error
                         }
                         openedSearchField = searchField
+                        if !isTahoeOrUp {
+                            try await clearStaleCharacterPickerSearch(searchField: searchField)
+                        }
                         try searchField.value(assign: search.query)
                         do {
                             _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
-                                try await elements.characterPickerSearchResult(search)
+                                try await elements.characterPickerSearchResult(search, searchField: searchField)
                             }
                         } catch let error as CancellationError {
                             throw error
                         } catch {
+                            let details = await elements.describeCharacterPickerSearchFailure(search, searchField: searchField)
+                            log.error("Emoji picker search result not found for \"\(emoji)\" (pos=\(search.position)): \(details)")
                             throw ReactionSearchError(emoji: emoji, underlying: error)
                         }
                         // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
                         try keyPresser.downArrow()
                         // 6 columns in the character picker matrix
-                        let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: 6)
+                        let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: MessagesAppElements.characterPickerColumnsPerRow)
                         // navigate to the emoji
                         for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
                         for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
