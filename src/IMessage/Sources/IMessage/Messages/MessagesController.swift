@@ -633,7 +633,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                         #if DEBUG
                         var focusedDescription = ""
                         try? self.elements.app.focusedElement().dumpXML(to: &focusedDescription, shallow: true)
-                        printLifecycle(event: "FOCUSED: \(focusedDescription)")
+                        lifecycleLog.info("@@ AX: FOCUSED: \(focusedDescription)")
                         #endif
                     case .windowCreated:
                         do {
@@ -1726,6 +1726,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
     func closeAllNonMainWindows() throws {
         try elements.app.appWindows().forEach { window in
+            guard window != elements.app else { return }
             if !elements.isMainWindow(window: window) {
                 try window.closeWindow()
             }
@@ -1735,7 +1736,10 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
     #if DEBUG
     func closeAllWindows() async throws {
         try await elements.mainWindow.closeWindow()
-        try elements.app.appWindows().forEach { try $0.closeWindow() }
+        try elements.app.appWindows().forEach {
+            guard $0 != elements.app else { return }
+            try $0.closeWindow()
+        }
     }
 
     func withAllWindowsClosed(perform: () throws -> Void) async throws {
@@ -1988,6 +1992,13 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         log.error("didn't observe a layout change within \(timeout)s, continuing anyways")
     }
 
+    private static var isScreenLocked: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        return (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true
+    }
+
     /// Polls the selected thread while automation is idle.
     func observeIdleActivity(
         requestID: UUID,
@@ -2007,9 +2018,29 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
             return
         }
 
+        guard !Self.isScreenLocked else {
+            #if DEBUG
+            log.debug("not observing activity, screen is locked")
+            #endif
+            return
+        }
+
+        guard occlusionMonitor.visible else {
+            #if DEBUG
+            log.debug("not observing activity, window occluded")
+            #endif
+            return
+        }
+
         let deepLink = try MessagesDeepLink(threadID: threadID, body: nil)
 
-        guard !elements.windowsAreHiddenFromAccessibility else { return }
+        if elements.cachedMainWindow?.isFrameValid != true,
+           elements.windowsAreHiddenFromAccessibility {
+            #if DEBUG
+            log.debug("not observing activity, windows hidden from accessibility")
+            #endif
+            return
+        }
 
         guard await isValid else {
             #if DEBUG
@@ -2025,13 +2056,6 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                 log.debug("activity: opened deep link, waiting for layout change")
                 try await self.waitForLayoutChange(timeout: 0.5)
             }
-        }
-
-        guard occlusionMonitor.visible else {
-            #if DEBUG
-            log.debug("not observing activity, window occluded")
-            #endif
-            return
         }
 
         let observationToSend = await activityObservation()
@@ -2095,26 +2119,52 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
 extension MessagesController {
     class OcclusionMonitor {
-        var visible: Bool = true
-        private var ncToken: NSObjectProtocol?
+        private let _visible = Protected(true)
+        var visible: Bool { _visible.read() }
+        private var ncTokens: [NSObjectProtocol] = []
+
+        private static func isMonitoredWindow(_ window: NSWindow) -> Bool {
+            let className = NSStringFromClass(type(of: window))
+            return className == "ElectronNSWindow" || className == "TextsSwift.CustomWindow"
+        }
+
+        private static func isWindowVisible(_ window: NSWindow) -> Bool {
+            window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        }
+
+        private func updateVisibility(excluding closingWindow: NSWindow? = nil, ignoreWhenEmpty: Bool = false) {
+            guard let windows = NSApp?.windows else { return }
+            let monitored = windows.filter { $0 !== closingWindow && Self.isMonitoredWindow($0) }
+            if ignoreWhenEmpty, monitored.isEmpty { return }
+            let isVisible = monitored.contains(where: Self.isWindowVisible)
+            _visible.withLock { $0 = isVisible }
+        }
 
         init() {
-            ncToken = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: nil) { notification in
-                log.trace("didChangeOcclusionStateNotification \(notification)")
-                guard let window = notification.object as? NSWindow else { return }
-
-                let className = NSStringFromClass(type(of: window))
-
-                guard className == "ElectronNSWindow" || className == "TextsSwift.CustomWindow" else {
-                    return
+            ncTokens = [
+                NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: nil) { [weak self] notification in
+                    log.trace("didChangeOcclusionStateNotification \(notification)")
+                    guard let window = notification.object as? NSWindow,
+                          Self.isMonitoredWindow(window) else { return }
+                    self?.updateVisibility()
+                },
+                NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: nil) { [weak self] notification in
+                    guard let window = notification.object as? NSWindow,
+                          Self.isMonitoredWindow(window) else { return }
+                    self?.updateVisibility(excluding: window)
+                },
+            ]
+            if Thread.isMainThread {
+                updateVisibility(ignoreWhenEmpty: true)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateVisibility(ignoreWhenEmpty: true)
                 }
-
-                self.visible = window.occlusionState.contains(.visible)
             }
         }
 
         deinit {
-            ncToken.map { NotificationCenter.default.removeObserver($0) }
+            ncTokens.forEach { NotificationCenter.default.removeObserver($0) }
         }
     }
 }

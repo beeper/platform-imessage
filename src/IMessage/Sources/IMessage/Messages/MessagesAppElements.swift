@@ -483,7 +483,9 @@ final class MessagesAppElements {
     }
 
     var windowsAreHiddenFromAccessibility: Bool {
-        (try? app.appWindows().contains(app)) == true
+        let (windows, mainWindow, focusedWindow) = (try? app.fetchOptional(\.appWindows, \.appMainWindow, \.appFocusedWindow)) ?? (nil, nil, nil)
+        let candidates = (windows ?? []) + [mainWindow, focusedWindow].compactMap { $0 }
+        return candidates.contains(app) && !candidates.contains(where: { $0 != app })
     }
 
     static func getSectionObjects(window: Accessibility.Element) throws -> LazyMapCollection<LazyFilterSequence<LazyMapSequence<LazySequence<[[String: CFTypeRef]]>.Elements, Accessibility.Element?>>, Accessibility.Element> {
@@ -505,12 +507,13 @@ final class MessagesAppElements {
     }
 
     func isMainWindow(window: Accessibility.Element) -> Bool {
+        guard window != app else { return false }
         // note: doing these are unreliable
         // 1. detecting presence of AXSplitter
         // 2. using getConversationList with useFastPath=true
         // A ConversationList in the window's sections only counts when the list is inside this window (a
         // non-main window's sections can point at the main window's list); otherwise search the tree.
-        Self.sectionConversationList(inside: window) != nil
+        return Self.sectionConversationList(inside: window) != nil
             || Self.getConversationList(window: window, useFastPath: false) != nil
             || Self.getCKConversationListCollectionView(window: window) != nil
     }
@@ -554,6 +557,7 @@ final class MessagesAppElements {
         // TODO: reason. eg this code path can repeatedly fail (such as after being automatically launched by imessage) until the user clicks on the app, which then actually causes the
         // TODO: sheet to appear and the automated close to work.
         let mainWindow = try app.appMainWindow()
+        guard mainWindow != app else { return }
         guard let sheet = mainWindow.firstChild(withRole: \.sheet) else {
             log.debug("(found no sheet to dismiss)")
             return
