@@ -9,11 +9,26 @@ enum OSA {
         if let scriptError { throw ErrorMessage(String(describing: scriptError)) }
     }
 
+    private static func chatIDs(for threadID: String) -> [String] {
+        guard isTahoeOrUp, let (service, type, id) = splitThreadID(threadID), service != "any" else {
+            return [threadID]
+        }
+        return [threadID, "any;\(type);\(id)"]
+    }
+
     static func send(threadID: String, text: String) throws {
         try run("""
-        const [tid, txt] = \(try jsonStringify([threadID, text]))
+        const [txt, ...tids] = \(try jsonStringify([text] + chatIDs(for: threadID)))
         const Messages = Application('/System/Applications/Messages.app')
-        const to = Messages.chats.byId(tid)()
+        let to
+        for (const tid of tids) {
+            try {
+                to = Messages.chats.byId(tid)()
+                break
+            } catch (e) {
+                if (!e || e.errorNumber !== -1728 || tid === tids[tids.length - 1]) throw e
+            }
+        }
         Messages.send(txt, { to })
         """)
     }
