@@ -49,6 +49,9 @@ extension MessagesController {
             parts.first { $0.index.rawValue == idx }
         } ?? (parts.count == 1 ? parts[0] : parts.first { $0.index.rawValue == 0 })
 
+        let database = try db
+        let siblingGUIDs = (try? database.siblingChatGUIDs(for: chatGUID)) ?? [chatGUID]
+
         if isReply, !overlay {
             if (partIndex != nil || !parts.isEmpty), targetPart == nil {
                 throw ErrorMessage("Could not find the target part")
@@ -57,8 +60,8 @@ extension MessagesController {
             let neighbors = Self.neighborMatchers(
                 for: message,
                 targetPart: targetPart,
-                in: chatGUID,
-                db: try db
+                in: siblingGUIDs,
+                db: database
             )
             let hasDuplicateNearby = neighbors.contains { $0.matcher == target }
             return MessageCell(
@@ -99,7 +102,7 @@ extension MessagesController {
             guard let targetPart else {
                 throw ErrorMessage("Could not find the target part")
             }
-            guard let closest = try db.findClosestSelectablePart(from: targetPart, parentMessage: message, in: chatGUID) else {
+            guard let closest = try database.findClosestSelectablePart(from: targetPart, parentMessage: message, in: siblingGUIDs) else {
                 throw ErrorMessage("Could not resolve selectable message cell")
             }
             return MessageCell(
@@ -184,7 +187,7 @@ extension MessagesController {
     private static func neighborMatchers(
         for message: Message,
         targetPart: Message.Part?,
-        in chatGUID: GUID<Chat>,
+        in chatGUIDs: [GUID<Chat>],
         db: IMDatabase
     ) -> [MessageCellNeighbor] {
         let maxNeighborsPerSide = 8
@@ -204,7 +207,7 @@ extension MessagesController {
             }
         }
         if abs(beforeOffset) <= maxNeighborsPerSide,
-           let beforeMessages = try? db.renderedMessages(in: chatGUID, relativeTo: message, direction: .newestFirst, limit: maxNeighborsPerSide) {
+           let beforeMessages = try? db.renderedMessages(in: chatGUIDs, relativeTo: message, direction: .newestFirst, limit: maxNeighborsPerSide) {
             outerBefore: for prev in beforeMessages {
                 guard let matchers = renderedParts(of: prev) else { break }
                 for matcher in matchers.reversed() {
@@ -228,7 +231,7 @@ extension MessagesController {
             }
         }
         if afterOffset <= maxNeighborsPerSide,
-           let afterMessages = try? db.renderedMessages(in: chatGUID, relativeTo: message, direction: .oldestFirst, limit: maxNeighborsPerSide) {
+           let afterMessages = try? db.renderedMessages(in: chatGUIDs, relativeTo: message, direction: .oldestFirst, limit: maxNeighborsPerSide) {
             outerAfter: for next in afterMessages {
                 guard let matchers = renderedParts(of: next) else { break }
                 for matcher in matchers {

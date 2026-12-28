@@ -196,7 +196,9 @@ export default class AppleiMessage implements PlatformAPI {
           texts.Sentry.captureMessage(`iMessage: ${event.toast.text}`)
         } else {
           if (event.type === ServerEventType.STATE_SYNC && event.objectName === 'thread' && event.mutationType === 'delete') {
-            event.entries.forEach(threadID => this.persistence?.deleteThread(threadID))
+            event.entries.forEach(threadID => {
+              void this.handleDeletedThreadPersistence(threadID)
+            })
           }
           evs.push(this.applyPersistedTranscriptionsToEvent(reviveSwiftMessageAPIValue(event)))
         }
@@ -219,8 +221,43 @@ export default class AppleiMessage implements PlatformAPI {
     return this.eventWatchingStartInFlight
   }
 
+  private getGroupThreadAliasMap = async (): Promise<Record<ThreadID, ThreadID>> => {
+    const swiftAPI = this.swiftPlatformAPI
+    if (typeof swiftAPI?.groupThreadAliasMap !== 'function') return {}
+    try {
+      // Call directly on `swiftAPI` so node-swift receives the bound native `this`.
+      return parseSwiftMessageAPIJSON<Record<ThreadID, ThreadID>>(await swiftAPI.groupThreadAliasMap())
+    } catch (error) {
+      texts.error('imsg: fetching group thread alias map failed:', error)
+      return {}
+    }
+  }
+
+  private reconcileAbsorbedThreadPersistence = async (): Promise<Record<ThreadID, ThreadID>> => {
+    const aliases = await this.getGroupThreadAliasMap()
+    if (!this.persistence) return aliases
+    for (const [absorbedID, canonicalID] of Object.entries(aliases)) {
+      this.persistence.mergeThread(absorbedID, canonicalID)
+    }
+    return aliases
+  }
+
+  private handleDeletedThreadPersistence = async (threadID: ThreadID): Promise<void> => {
+    const { persistence } = this
+    if (!persistence) return
+    const aliases = await this.getGroupThreadAliasMap()
+    if (this.persistence !== persistence) return
+    const canonicalID = aliases[threadID]
+    if (canonicalID) {
+      persistence.mergeThread(threadID, canonicalID)
+      return
+    }
+    persistence.deleteThread(threadID)
+  }
+
   private startEventWatchingAfterInitialThreads = async (): Promise<void> => {
     if (!this.onEvent || this.eventWatchingStarted) return
+    await this.reconcileAbsorbedThreadPersistence()
     await this.startEventWatchingFromCurrentState().catch(error => {
       texts.error('imsg: event watching startup failed:', error)
     })
@@ -283,6 +320,7 @@ export default class AppleiMessage implements PlatformAPI {
     if (texts.isLoggingEnabled) console.time('imsg getThreads')
     let page = await this.getThreadsPage(folderName, pagination)
     if (folderName === 'normal' && !pagination?.cursor) {
+      await this.reconcileAbsorbedThreadPersistence()
       await this.startEventWatchingAfterInitialThreads()
       await this.reconcilePendingArchives().catch(error => {
         texts.error('imsg: resuming archives that waited for unsent messages failed:', error)
@@ -674,6 +712,14 @@ export default class AppleiMessage implements PlatformAPI {
     const chat = await this.getThread(hashedThreadID)
     if (!isCurrent()) return
     if (!chat) {
+      const aliases = await this.getGroupThreadAliasMap()
+      if (!isCurrent()) return
+      const canonicalID = aliases[hashedThreadID]
+      if (canonicalID) {
+        this.persistence?.mergeThread(hashedThreadID, canonicalID)
+        await this.reconcilePendingArchive(canonicalID, isCurrent)
+        return
+      }
       this.persistence?.deleteThread(hashedThreadID)
       return
     }

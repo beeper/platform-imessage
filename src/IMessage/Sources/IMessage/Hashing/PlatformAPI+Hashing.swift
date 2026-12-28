@@ -5,7 +5,7 @@ import PlatformSDK
 private let platformAPIHasWarmedThreadHasher = Protected(false)
 
 extension PlatformAPI {
-    nonisolated static func originalThreadID(db: IMDatabase, _ threadID: String) throws -> String {
+    nonisolated static func rawOriginalThreadID(db: IMDatabase, _ threadID: String) throws -> String {
         guard threadID.hasPrefix("imsg") else {
             return threadID
         }
@@ -24,6 +24,11 @@ extension PlatformAPI {
             }
             return try Hasher.thread.recoverOriginal(fromToken: threadID)
         }
+    }
+
+    nonisolated static func originalThreadID(db: IMDatabase, _ threadID: String) throws -> String {
+        let raw = try rawOriginalThreadID(db: db, threadID)
+        return try db.canonicalChatGUID(for: raw)
     }
 
     nonisolated static func originalParticipantID(_ userID: String) throws -> String {

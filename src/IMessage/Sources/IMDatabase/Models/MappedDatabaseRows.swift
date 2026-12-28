@@ -139,11 +139,13 @@ public struct MappedMessageRow: MappedDatabaseRow {
 
     // Extensions selected by mapped-message queries. These are not columns on
     // the `message` table; they come from joins or computed SQL aliases.
-    public let threadID: String?
+    public internal(set) var threadID: String?
     public let chatRowID: Int?
     public let roomName: String?
-    public let participantID: String?
-    public let otherID: String?
+    public internal(set) var participantID: String?
+    public internal(set) var otherID: String?
+    internal let participantPersonCentricID: String?
+    internal let otherPersonCentricID: String?
 
     public init(row: borrowing Row, columns: MappedRowColumnIndexes) throws {
         rowID = try row.requiredInt("ROWID", columns: columns, row: Self.self)
@@ -185,12 +187,29 @@ public struct MappedMessageRow: MappedDatabaseRow {
         roomName = try row.string("room_name", columns: columns)
         participantID = try row.string("participantID", columns: columns)
         otherID = try row.string("otherID", columns: columns)
+        participantPersonCentricID = try row.string("participantPersonCentricID", columns: columns)
+        otherPersonCentricID = try row.string("otherPersonCentricID", columns: columns)
+    }
+
+    mutating func applyCluster(_ cluster: GroupThreadCluster) {
+        threadID = cluster.canonicalGUID
+        participantID = cluster.canonicalHandleID(
+            forPersonCentricID: participantPersonCentricID,
+            fallbackHandleID: participantID
+        )
+        otherID = cluster.canonicalHandleID(
+            forPersonCentricID: otherPersonCentricID,
+            fallbackHandleID: otherID
+        )
     }
 }
 
 public struct MappedChatRow: MappedDatabaseRow {
     public let rowID: Int
     public let guid: String
+    /// Logical thread GUID exposed to callers. Equal to `guid` for unsplit
+    /// chats, and anchored to the canonical sibling's GUID for split groups.
+    public internal(set) var threadGUID: String
     public let state: Int
     public let properties: Data?
     public let chatIdentifier: String?
@@ -202,7 +221,7 @@ public struct MappedChatRow: MappedDatabaseRow {
     public let groupID: String?
     /// Apple nanosecond timestamp of the latest message read in this chat.
     /// Stringify at JSON/API boundaries when it needs to cross into JavaScript.
-    public let lastReadMessageTimestamp: Int?
+    public internal(set) var lastReadMessageTimestamp: Int?
 
     // Extensions selected by mapped-thread queries. These are not columns on
     // the `chat` table; they are computed SQL aliases.
@@ -210,7 +229,9 @@ public struct MappedChatRow: MappedDatabaseRow {
 
     public init(row: borrowing Row, columns: MappedRowColumnIndexes) throws {
         rowID = try row.requiredInt("ROWID", columns: columns, row: Self.self)
-        guid = try row.requiredString("guid", columns: columns, row: Self.self)
+        let rawGUID = try row.requiredString("guid", columns: columns, row: Self.self)
+        guid = rawGUID
+        threadGUID = rawGUID
         state = try row.int("state", columns: columns) ?? 0
         properties = try row.data("properties", columns: columns)
         chatIdentifier = try row.string("chat_identifier", columns: columns)
@@ -222,6 +243,12 @@ public struct MappedChatRow: MappedDatabaseRow {
         groupID = try row.string("group_id", columns: columns)
         lastReadMessageTimestamp = try row.int("last_read_message_timestamp", columns: columns)
         msgDate = try row.int("msgDate", columns: columns)
+    }
+
+    mutating func applyCluster(_ cluster: GroupThreadCluster) {
+        threadGUID = cluster.canonicalGUID
+        let existingLastRead = lastReadMessageTimestamp ?? 0
+        lastReadMessageTimestamp = max(existingLastRead, cluster.maxLastReadMessageTimestamp)
     }
 }
 
@@ -322,7 +349,8 @@ public struct MappedReactionMessageRow: MappedDatabaseRow {
 
     // Extension selected by mapped-reaction queries. This aliases `handle.id`
     // for the sender associated with the reaction message.
-    public let participantID: String?
+    public internal(set) var participantID: String?
+    internal let participantPersonCentricID: String?
 
     public init(row: borrowing Row, columns: MappedRowColumnIndexes) throws {
         rowID = try row.requiredInt("ROWID", columns: columns, row: Self.self)
@@ -332,6 +360,14 @@ public struct MappedReactionMessageRow: MappedDatabaseRow {
         associatedMessageGUID = try row.requiredString("associated_message_guid", columns: columns, row: Self.self)
         associatedMessageEmoji = try row.string("associated_message_emoji", columns: columns)
         participantID = try row.string("participantID", columns: columns)
+        participantPersonCentricID = try row.string("participantPersonCentricID", columns: columns)
+    }
+
+    mutating func applyCluster(_ cluster: GroupThreadCluster) {
+        participantID = cluster.canonicalHandleID(
+            forPersonCentricID: participantPersonCentricID,
+            fallbackHandleID: participantID
+        )
     }
 }
 

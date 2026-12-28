@@ -41,6 +41,8 @@ export declare class NativePlatformAPI {
 
   getThreadIDs: () => Promise<string>
 
+  groupThreadAliasMap?: () => Promise<string>
+
   getMessage: (threadID: ThreadID, messageID: MessageID) => Promise<string>
 
   getOriginalObject: (objName: 'thread' | 'message', objectID: ThreadID | MessageID) => Promise<string>

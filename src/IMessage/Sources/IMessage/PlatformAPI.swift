@@ -33,6 +33,7 @@ public final class PlatformAPI {
     private let database = PlatformAPIDatabase()
     private let currentUserCache = Protected<PlatformSDK.CurrentUser?>()
     private let dndUserIDs = Protected(Set<String>())
+    private let groupRouteTracker = Protected(GroupRouteTracker())
     private typealias QueuedReadReceipt = (id: UUID, task: Task<Void, Error>)
     private let queuedReadReceipts = Protected<[String: QueuedReadReceipt]>([:])
 
@@ -113,9 +114,12 @@ public final class PlatformAPI {
     public func startEventWatchingFromCurrentState() async throws {
         let database = database
         let currentUserCache = currentUserCache
+        let groupRouteTracker = groupRouteTracker
         let snapshot = try await Task.detached(priority: .userInitiated) {
             try database.withDatabase { db in
-                (
+                let topology = try db.groupThreadTopology()
+                groupRouteTracker.withLock { $0.seedIfAbsent(topology: topology) }
+                return (
                     cursor: try db.messageUpdateCursorSnapshot(),
                     currentUserID: try Self.currentUser(db: db, cache: currentUserCache).id
                 )
@@ -151,14 +155,24 @@ public final class PlatformAPI {
     }
 
     public func getThreads(folderName: String, pagination: PlatformSDK.PaginationArg?) async throws -> PlatformSDK.PaginatedWithCursors<PlatformSDK.Thread> {
-        try await runDBQuery { db, currentUser, accountID in
-            try Self.getThreads(
+        let groupRouteTracker = groupRouteTracker
+        return try await runDBQuery { db, currentUser, accountID in
+            let topology = try db.groupThreadTopology()
+            let page = try Self.getThreads(
                 db: db,
                 folderName: folderName,
                 pagination: pagination,
                 currentUser: currentUser,
                 accountID: accountID
             )
+            let returnedCanonicalGUIDs = page.items.compactMap { thread in
+                try? Self.rawOriginalThreadID(db: db, thread.id)
+            }
+            groupRouteTracker.withLock {
+                $0.seedIfAbsent(topology: topology)
+                $0.acknowledge(canonicalGUIDs: returnedCanonicalGUIDs, topology: topology)
+            }
+            return page
         }
     }
 
@@ -175,19 +189,39 @@ public final class PlatformAPI {
     }
 
     public func getThread(threadID: String) async throws -> PlatformSDK.Thread? {
-        try await runDBQuery { db, currentUser, accountID in
-            try Self.getThread(
+        let groupRouteTracker = groupRouteTracker
+        return try await runDBQuery { db, currentUser, accountID in
+            let topology = try db.groupThreadTopology()
+            let thread = try Self.getThread(
                 db: db,
                 threadID: threadID,
                 currentUser: currentUser,
                 accountID: accountID
             )
+            if let raw = try? Self.rawOriginalThreadID(db: db, threadID) {
+                groupRouteTracker.withLock {
+                    $0.acknowledge(canonicalGUIDs: [raw], topology: topology)
+                }
+            }
+            return thread
         }
     }
 
     public func getThreadIDs() async throws -> [String] {
         try await runDBQuery { db, _, _ in
             try db.allThreadGUIDs().map { Hasher.thread.tokenizeRemembering(pii: $0) }
+        }
+    }
+
+    public func groupThreadAliasMap() async throws -> [String: String] {
+        try await runDBQuery { db, _, _ in
+            let aliases = try db.groupThreadAliases()
+            var hashed = [String: String]()
+            hashed.reserveCapacity(aliases.count)
+            for (absorbed, canonical) in aliases {
+                hashed[Hasher.thread.tokenizeRemembering(pii: absorbed)] = Hasher.thread.tokenizeRemembering(pii: canonical)
+            }
+            return hashed
         }
     }
 
@@ -255,20 +289,21 @@ public final class PlatformAPI {
     }
 
     public func updateThread(threadID publicThreadID: String, muted: Bool) async throws {
-        let database = database
-        let (threadID, dndKey) = try await Task.detached(priority: .userInitiated) {
-            try database.withDatabase { db -> (String, String?) in
-                let threadID = try Self.originalThreadID(db: db, publicThreadID)
-                let chat = try db.mappedThreadRow(guid: threadID)
-                return (threadID, chat?.roomName?.isEmpty == false ? chat?.groupID : chat?.chatIdentifier)
+        try await withMessagesController { controller in
+            let (activeThreadID, dndKey) = try self.database.withDatabase { db -> (String, String?) in
+                let target = try self.resolveWriteTarget(db: db, publicThreadID: publicThreadID, expectedAudience: nil)
+                let chat = try db.mappedThreadRow(guid: target.canonical)
+                let key = chat?.roomName?.isEmpty == false ? chat?.groupID : chat?.chatIdentifier
+                return (chat?.guid ?? target.active, key)
             }
-        }.value
-        let key = try dndKey.orThrow(ErrorMessage("chat not found"))
-        try await withMessagesController {
-            guard Self.permanentDNDThreadIDs().contains(key) != muted else { return }
-            try await $0.toggleHideAlerts(threadID: threadID)
+            guard let dndKey, !dndKey.isEmpty else {
+                throw ErrorMessage("chat not found")
+            }
+            let isMutedNow = { Self.permanentDNDThreadIDs().contains(dndKey) }
+            guard isMutedNow() != muted else { return }
+            try await controller.toggleHideAlerts(threadID: activeThreadID)
             try await retry(withTimeout: 5, interval: 0.1) {
-                guard Self.permanentDNDThreadIDs().contains(key) == muted else {
+                guard isMutedNow() == muted else {
                     throw ErrorMessage("Hide Alerts didn't change this chat")
                 }
             }
@@ -276,8 +311,26 @@ public final class PlatformAPI {
     }
 
     public func deleteThread(threadID publicThreadID: String) async throws {
-        let threadID = try originalThreadID(for: publicThreadID)
-        try await withMessagesController { try await $0.deleteThread(threadID: threadID) }
+        try await withMessagesController { controller in
+            let (canonicalThreadID, memberGUIDs) = try self.database.withDatabase { db -> (String, [String]) in
+                let canonical = try Self.originalThreadID(db: db, publicThreadID)
+                let members = try db.siblingGroupChatGUIDs(for: GUID<Chat>(stringLiteral: canonical)).map(\.description)
+                return (canonical, members.isEmpty ? [canonical] : members)
+            }
+            guard let activeThreadID = memberGUIDs.first else { return }
+            try await controller.deleteThread(threadID: activeThreadID)
+
+            let remainingCandidates = Array(memberGUIDs.dropFirst())
+            if !remainingCandidates.isEmpty {
+                let survivors = try self.database.withDatabase { db in
+                    try db.activeGroupChatGUIDs(among: remainingCandidates)
+                }
+                for survivorGUID in survivors {
+                    try await controller.deleteThread(threadID: survivorGUID)
+                }
+            }
+            self.groupRouteTracker.withLock { $0.clear(canonicalGUID: canonicalThreadID) }
+        }
     }
 
     public func sendMessage(threadID publicThreadID: String, text: String?, filePath: String?, quotedMessageID: String?) async throws -> PlatformSDK.MessageSendResult {
@@ -285,20 +338,26 @@ public final class PlatformAPI {
             throw ErrorMessage("File does not exist: \(filePath)")
         }
 
-        let threadID = try originalThreadID(for: publicThreadID)
+        let preTarget = try resolvedWriteTarget(for: publicThreadID)
 
-        if threadID.hasPrefix("SMS;-;"), threadID.contains("@") {
+        if preTarget.active.hasPrefix("SMS;-;"), preTarget.active.contains("@") {
             throw ErrorMessage("Cannot send message to email address over SMS")
         }
 
         return try await withMessageSendLock {
-            let lastRowID = try await performControllerOperation(
+            let attemptTarget = try await self.performControllerOperation(
                 name: "sendMessage",
                 retries: quotedMessageID == nil ? 1 : 2,
-                prepareAttempt: { try await self.lastMessageRowID() }
+                prepareAttempt: {
+                    let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: preTarget.audience)
+                    let lastRowID = try await self.lastMessageRowID()
+                    return (target: target, lastRowID: lastRowID)
+                },
+                shouldRetry: { !($0 is GroupAudienceChangedError) }
             ) { controller in
+                let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: preTarget.audience)
                 try await controller.sendMessage(
-                    threadID: threadID,
+                    threadID: target.active,
                     text: text,
                     filePath: filePath,
                     quotedMessageID: quotedMessageID
@@ -306,10 +365,10 @@ public final class PlatformAPI {
             }
 
             return try await waitForMessageSend(
-                threadID: threadID,
+                threadID: attemptTarget.target.canonical,
                 expectedLinkedMessageID: quotedMessageID,
                 text: text,
-                lastRowID: lastRowID,
+                lastRowID: attemptTarget.lastRowID,
                 timeout: messageSendTimeout
             )
         }
@@ -331,8 +390,11 @@ public final class PlatformAPI {
             throw ErrorMessage("Tried to edit message to have empty content")
         }
 
-        let threadID = try originalThreadID(for: publicThreadID)
-        try await withMessagesController { try await $0.editMessage(threadID: threadID, messageID: messageID, newText: text) }
+        let preTarget = try resolvedWriteTarget(for: publicThreadID)
+        try await withMessagesController { controller in
+            let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: preTarget.audience)
+            try await controller.editMessage(threadID: target.active, messageID: messageID, newText: text)
+        }
     }
 
     public func sendActivityIndicator(type: String, threadID publicThreadID: String?) async throws {
@@ -345,16 +407,17 @@ public final class PlatformAPI {
             return
         }
 
-        let threadID = try originalThreadID(for: publicThreadID)
+        let preTarget = try resolvedWriteTarget(for: publicThreadID)
 
         // Group chat typing indicators require Tahoe+.
-        guard isTahoeOrUp || singleParticipantAddress(threadID) != nil else {
+        guard isTahoeOrUp || singleParticipantAddress(preTarget.active) != nil else {
             return
         }
 
         try await withMessagesController { controller in
+            let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: preTarget.audience)
             if type == "typing" {
-                try await controller.sendTypingStatus(threadID: threadID)
+                try await controller.sendTypingStatus(threadID: target.active)
             } else {
                 try await controller.clearTypingStatus()
             }
@@ -362,7 +425,9 @@ public final class PlatformAPI {
     }
 
     public func deleteMessage(threadID publicThreadID: String, messageID: String, forEveryone: Bool = true) async throws {
-        let threadID = try originalThreadID(for: publicThreadID)
+        let preTarget = try resolvedWriteTarget(for: publicThreadID)
+        let canonicalThreadID = preTarget.canonical
+        let publicCanonicalThreadID = Hasher.thread.tokenizeRemembering(pii: canonicalThreadID)
         let (guid, partIndex) = messageIDParts(fromID: messageID)
         if let partIndex, partIndex < 0 {
             throw ErrorMessage("Cannot delete message part \(messageID)")
@@ -372,7 +437,7 @@ public final class PlatformAPI {
             case live(row: MappedMessageRow, beforeMappedIDs: [String], targetPartIndex: Int?, controllerMessageID: String)
         }
         let target = try await runDBQuery { db, currentUser, accountID -> DeleteTarget in
-            guard let row = try db.mappedMessageRow(guid: guid, inChat: threadID) else {
+            guard let row = try db.mappedMessageRow(guid: guid, inChat: canonicalThreadID) else {
                 if !forEveryone,
                    let anyRow = try db.mappedMessageRow(guid: guid),
                    anyRow.threadID == nil {
@@ -383,7 +448,7 @@ public final class PlatformAPI {
             let beforeMessages = try Self.mappedMessages(
                 db: db,
                 messageRow: row,
-                threadID: threadID,
+                threadID: canonicalThreadID,
                 currentUserID: currentUser.id,
                 accountID: accountID
             )
@@ -453,7 +518,7 @@ public final class PlatformAPI {
 
         guard case let .live(row, beforeMappedIDs, targetPartIndex, controllerMessageID) = target else {
             try await EventWatcherLifecycle.shared.sendEvents([
-                .deleteMessages(threadID: publicThreadID, ids: [messageID])
+                .deleteMessages(threadID: publicCanonicalThreadID, ids: [messageID])
             ])
             return
         }
@@ -465,14 +530,20 @@ public final class PlatformAPI {
             if row.service.map(Chat.ServiceName.init(rawValue:))?.isSMS == true {
                 throw ErrorMessage("Can only unsend iMessages")
             }
-            try await withMessagesController { try await $0.undoSend(threadID: threadID, messageID: controllerMessageID) }
+            try await withMessagesController { controller in
+                let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: preTarget.audience)
+                try await controller.undoSend(threadID: target.active, messageID: controllerMessageID)
+            }
             return
         }
 
-        try await withMessagesController { try await $0.deleteMessage(threadID: threadID, messageID: controllerMessageID) }
+        try await withMessagesController { controller in
+            let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: preTarget.audience)
+            try await controller.deleteMessage(threadID: target.active, messageID: controllerMessageID)
+        }
         let removedWholeMessage: Bool = try await retry(withTimeout: messageDeleteLandTimeout, interval: 0.1) {
             try await self.runDBQuery { db, _, _ in
-                guard try db.mappedMessageRow(guid: guid, inChat: threadID) != nil else {
+                guard try db.mappedMessageRow(guid: guid, inChat: canonicalThreadID) != nil else {
                     return true
                 }
                 if let targetPartIndex {
@@ -487,16 +558,17 @@ public final class PlatformAPI {
 
         let removedIDs = removedWholeMessage && !beforeMappedIDs.isEmpty ? beforeMappedIDs : [messageID]
         try await EventWatcherLifecycle.shared.sendEvents([
-            .deleteMessages(threadID: publicThreadID, ids: removedIDs)
+            .deleteMessages(threadID: publicCanonicalThreadID, ids: removedIDs)
         ])
     }
 
     public func sendReadReceipt(threadID publicThreadID: String) async throws {
         let database = database
-        let (threadID, isRead) = try await Task.detached(priority: .userInitiated) {
+        let (canonicalThreadID, activeThreadID, isRead) = try await Task.detached(priority: .userInitiated) {
             try database.withDatabase { db in
-                let threadID = try Self.originalThreadID(db: db, publicThreadID)
-                return (threadID, try db.isThreadRead(chatGUID: threadID))
+                let canonical = try Self.originalThreadID(db: db, publicThreadID)
+                let active = try db.activeChatGUID(for: canonical)
+                return (canonical, active, try db.isThreadRead(chatGUID: canonical))
             }
         }.value
         guard !isRead else {
@@ -505,15 +577,19 @@ public final class PlatformAPI {
 
         let queuedReadReceipts = queuedReadReceipts
         let task = queuedReadReceipts.withLock { queued in
-            if let receipt = queued[threadID] { return receipt.task }
+            if let receipt = queued[canonicalThreadID] { return receipt.task }
             let id = UUID()
             let task = MessagesControllerAutomationLane.escapingTask {
-                defer { Self.dequeueReadReceipt(queuedReadReceipts, threadID: threadID, id: id) }
-                try await self.markThreadRead(threadID: threadID, publicThreadID: publicThreadID) {
-                    Self.dequeueReadReceipt(queuedReadReceipts, threadID: threadID, id: id)
+                defer { Self.dequeueReadReceipt(queuedReadReceipts, threadID: canonicalThreadID, id: id) }
+                try await self.markThreadRead(
+                    canonicalThreadID: canonicalThreadID,
+                    activeThreadID: activeThreadID,
+                    publicThreadID: publicThreadID
+                ) {
+                    Self.dequeueReadReceipt(queuedReadReceipts, threadID: canonicalThreadID, id: id)
                 }
             }
-            queued[threadID] = (id, task)
+            queued[canonicalThreadID] = (id, task)
             return task
         }
         try await task.value
@@ -526,14 +602,15 @@ public final class PlatformAPI {
     }
 
     private func markThreadRead(
-        threadID: String,
+        canonicalThreadID: String,
+        activeThreadID: String,
         publicThreadID: String,
         onStart: @escaping @Sendable () -> Void
     ) async throws {
         let database = database
         let readNow: @Sendable () async throws -> Bool = {
             try await Task.detached(priority: .userInitiated) {
-                try database.withDatabase { try $0.isThreadRead(chatGUID: threadID) }
+                try database.withDatabase { try $0.isThreadRead(chatGUID: canonicalThreadID) }
             }.value
         }
         try await retry(retries: 1, interval: 1) { attempt in
@@ -541,7 +618,7 @@ public final class PlatformAPI {
             let path: String = try await withMessagesController { controller in
                 onStart()
                 guard try await !readNow() else { return "already-read" }
-                return try await controller.toggleThreadRead(threadID: threadID, read: true, isAlreadyDone: readNow)
+                return try await controller.toggleThreadRead(threadID: activeThreadID, read: true, isAlreadyDone: readNow)
             }
             try await retry(withTimeout: readReceiptLandTimeout, interval: 0.1) {
                 guard try await readNow() else {
@@ -576,8 +653,8 @@ public final class PlatformAPI {
             }
         }
 
-        let threadID = try originalThreadID(for: reference.threadID)
-        try await withMessagesController { try await $0.loadAttachment(threadID: threadID, messageID: reference.messageID) }
+        let (_, activeThreadID) = try resolvedThreadIDs(for: reference.threadID)
+        try await withMessagesController { try await $0.loadAttachment(threadID: activeThreadID, messageID: reference.messageID) }
 
         let loadedMessage = try await waitForLoadedAttachment(
             threadID: reference.threadID,
@@ -626,24 +703,37 @@ public final class PlatformAPI {
             throw ErrorMessage(on ? "Adding sticker reactions isn't supported" : "Removing sticker reactions isn't supported")
         }
 
-        let threadID = try originalThreadID(for: publicThreadID)
+        let preTarget = try resolvedWriteTarget(for: publicThreadID)
 
-        try await retryReactionOperation(threadID: threadID, messageID: messageID, reaction: reaction, on: on)
+        try await retryReactionOperation(
+            publicThreadID: publicThreadID,
+            canonicalThreadID: preTarget.canonical,
+            expectedAudience: preTarget.audience,
+            messageID: messageID,
+            reaction: reaction,
+            on: on
+        )
     }
 
     public func markAsUnread(threadID publicThreadID: String) async throws {
-        let threadID = try originalThreadID(for: publicThreadID)
-        try await withMessagesController { try await $0.toggleThreadRead(threadID: threadID, read: false) }
+        let preTarget = try resolvedWriteTarget(for: publicThreadID)
+        try await withMessagesController { controller in
+            let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: preTarget.audience)
+            try await controller.toggleThreadRead(threadID: target.active, read: false)
+        }
     }
 
     public func notifyAnyway(threadID publicThreadID: String) async throws {
-        let threadID = try originalThreadID(for: publicThreadID)
-        try await withMessagesController { try await $0.notifyAnyway(threadID: threadID) }
+        let preTarget = try resolvedWriteTarget(for: publicThreadID)
+        try await withMessagesController { controller in
+            let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: preTarget.audience)
+            try await controller.notifyAnyway(threadID: target.active)
+        }
     }
 
     public func getThreadActivityStatus(threadID publicThreadID: String) async throws -> ThreadActivityObservation {
-        let threadID = try originalThreadID(for: publicThreadID)
-        return try await withMessagesController { try await $0.activityStatus(threadID: threadID) }
+        let (_, activeThreadID) = try resolvedThreadIDs(for: publicThreadID)
+        return try await withMessagesController { try await $0.activityStatus(threadID: activeThreadID) }
     }
 
     public func onThreadSelected(
@@ -769,10 +859,45 @@ public final class PlatformAPI {
         // Clear cached state so logout/relogin in Messages.app while Beeper
         // restarts the account doesn't reuse stale state.
         currentUserCache.withLock { $0 = nil }
+        groupRouteTracker.withLock { $0.clearAll() }
         await SystemSettingsOnboarding.stop()
         EventWatcherLifecycle.shared.cancelWatchingIfNecessary(clearEventCallback: true)
         database.stopListeningAndReset()
         try await disposeCachedMessagesController()
+    }
+
+    private func resolvedThreadIDs(for publicThreadID: String) throws -> (canonical: String, active: String) {
+        try database.withDatabase { db in
+            let canonical = try Self.originalThreadID(db: db, publicThreadID)
+            let active = try db.activeChatGUID(for: canonical)
+            return (canonical, active)
+        }
+    }
+
+    private func resolvedWriteTarget(
+        for publicThreadID: String,
+        expectedAudience: GroupRouteAudience? = nil
+    ) throws -> ResolvedWriteTarget {
+        try database.withDatabase { db in
+            try resolveWriteTarget(db: db, publicThreadID: publicThreadID, expectedAudience: expectedAudience)
+        }
+    }
+
+    private func resolveWriteTarget(
+        db: IMDatabase,
+        publicThreadID: String,
+        expectedAudience: GroupRouteAudience?
+    ) throws -> ResolvedWriteTarget {
+        let rawGUID = try Self.rawOriginalThreadID(db: db, publicThreadID)
+        let topology = try db.groupThreadTopology()
+        return try groupRouteTracker.withLock { tracker in
+            try tracker.resolveWriteTarget(
+                rawGUID: rawGUID,
+                topology: topology,
+                expectedAudience: expectedAudience,
+                loadAudience: { guid in try db.groupAudience(forChatGUID: guid) }
+            )
+        }
     }
 
     private func originalThreadID(for publicThreadID: String) throws -> String {
@@ -879,19 +1004,30 @@ public final class PlatformAPI {
         })
     }
 
-    private func retryReactionOperation(threadID: String, messageID: String, reaction: String, on: Bool) async throws {
+    private func retryReactionOperation(
+        publicThreadID: String,
+        canonicalThreadID: String,
+        expectedAudience: GroupRouteAudience?,
+        messageID: String,
+        reaction: String,
+        on: Bool
+    ) async throws {
         try await withMessageSendLock {
             try await performControllerOperation(
                 name: on ? "addReaction" : "removeReaction",
                 retries: 2,
-                prepareAttempt: { try await self.lastMessageRowID() },
-                shouldRetry: { !($0 is ReactionSearchError) }
+                prepareAttempt: {
+                    _ = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: expectedAudience)
+                    return try await self.lastMessageRowID()
+                },
+                shouldRetry: { !($0 is ReactionSearchError) && !($0 is GroupAudienceChangedError) }
             ) { controller in
-                try await controller.setReaction(threadID: threadID, messageID: messageID, reactionName: reaction, on: on)
+                let target = try self.resolvedWriteTarget(for: publicThreadID, expectedAudience: expectedAudience)
+                try await controller.setReaction(threadID: target.active, messageID: messageID, reactionName: reaction, on: on)
             } afterAttempt: { lastRowID in
                 do {
                     _ = try await self.waitForMessageSend(
-                        threadID: threadID,
+                        threadID: canonicalThreadID,
                         expectedLinkedMessageID: messageID,
                         text: nil,
                         lastRowID: lastRowID,
@@ -974,8 +1110,13 @@ public final class PlatformAPI {
         if sentThreadID == threadID {
             return true
         }
-        guard !threadIDIsForGroup(threadID), !threadIDIsForGroup(sentThreadID) else {
-            return false
+        if threadIDIsForGroup(threadID) || threadIDIsForGroup(sentThreadID) {
+            guard threadIDIsForGroup(threadID), threadIDIsForGroup(sentThreadID) else {
+                return false
+            }
+            return try database.withDatabase { db in
+                try db.canonicalChatGUID(for: threadID) == db.canonicalChatGUID(for: sentThreadID)
+            }
         }
         if let cached = cache.read()[sentThreadID] {
             return cached
@@ -1054,8 +1195,12 @@ public final class PlatformAPI {
         currentUser: PlatformSDK.CurrentUser,
         accountID: String
     ) throws -> PlatformSDK.Thread? {
-        let threadID = try originalThreadID(db: db, publicThreadID)
-        guard let chatRow = try db.mappedThreadRow(guid: threadID) else {
+        let rawThreadID = try rawOriginalThreadID(db: db, publicThreadID)
+        let canonicalThreadID = try db.canonicalChatGUID(for: rawThreadID)
+        guard rawThreadID == canonicalThreadID else {
+            return nil
+        }
+        guard let chatRow = try db.mappedThreadRow(guid: canonicalThreadID) else {
             return nil
         }
         let context = try threadMapperContext(db: db, chatRows: [chatRow], currentUser: currentUser, accountID: accountID)

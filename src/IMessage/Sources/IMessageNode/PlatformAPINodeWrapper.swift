@@ -83,6 +83,10 @@ import PlatformSDK
         try encodeJSON(try await api.getThreadIDs())
     }
 
+    @NodeMethod func groupThreadAliasMap() async throws -> String {
+        try encodeJSON(try await api.groupThreadAliasMap())
+    }
+
     @NodeMethod func getMessage(threadID: String, messageID: String) async throws -> String {
         let message = try await api.getMessage(threadID: threadID, messageID: messageID)
         return try encodeJSON(message?.jsonObject)

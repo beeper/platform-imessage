@@ -72,7 +72,7 @@ extension MessagesController {
             additionalIdentifiers = contacts?.relatedAddresses(for: String(address)) ?? []
         }
 
-        let allowedList = (try? database.siblingDirectChatGUIDs(for: targetGUID, additionalIdentifiers: additionalIdentifiers)) ?? [targetGUID]
+        let allowedList = (try? database.siblingChatGUIDs(for: targetGUID, additionalIdentifiers: additionalIdentifiers)) ?? [targetGUID]
         let allowedSet = Set(allowedList)
 
         var expectedWindows = [[MessageCellMatcher]]()
@@ -87,8 +87,8 @@ extension MessagesController {
         if let messageGUID = deepLink.targetMessageGUID,
            let (targetMessage, messageChatGUID) = try? database.message(with: GUID<Message>(stringLiteral: messageGUID), withAttachments: false),
            allowedSet.contains(messageChatGUID) {
-            let before = (try? database.renderedMessages(in: messageChatGUID, relativeTo: targetMessage, direction: .newestFirst, limit: 8))?.reversed() ?? []
-            let after = (try? database.renderedMessages(in: messageChatGUID, relativeTo: targetMessage, direction: .oldestFirst, limit: 8)) ?? []
+            let before = (try? database.renderedMessages(in: allowedList, relativeTo: targetMessage, direction: .newestFirst, limit: 8))?.reversed() ?? []
+            let after = (try? database.renderedMessages(in: allowedList, relativeTo: targetMessage, direction: .oldestFirst, limit: 8)) ?? []
             let centered = (Array(before) + [targetMessage] + after).flatMap(Self.transcriptMatchers(for:))
             if !centered.isEmpty {
                 expectedWindows.append(centered)
@@ -251,11 +251,12 @@ extension MessagesController {
                 if visible.count == 1 {
                     return .collided
                 }
+                let otherSiblingGUIDs = (try? database.siblingChatGUIDs(for: otherGUID)) ?? [otherGUID]
                 let before = beforeCount > 0
-                    ? ((try? database.renderedMessages(in: otherGUID, relativeTo: otherMessage, direction: .newestFirst, limit: beforeCount + 2))?.reversed() ?? [])
+                    ? ((try? database.renderedMessages(in: otherSiblingGUIDs, relativeTo: otherMessage, direction: .newestFirst, limit: beforeCount + 2))?.reversed() ?? [])
                     : []
                 let after = afterCount > 0
-                    ? ((try? database.renderedMessages(in: otherGUID, relativeTo: otherMessage, direction: .oldestFirst, limit: afterCount + 2)) ?? [])
+                    ? ((try? database.renderedMessages(in: otherSiblingGUIDs, relativeTo: otherMessage, direction: .oldestFirst, limit: afterCount + 2)) ?? [])
                     : []
                 let otherMatchers = (Array(before) + [otherMessage] + after).flatMap(Self.transcriptMatchers(for:))
                 if Self.matchingSlice(of: visible, in: otherMatchers) != nil {

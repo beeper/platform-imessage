@@ -120,6 +120,14 @@ public extension Statement {
         try SQLiteError.check(sqlite3_reset(handle))
     }
 
+    func stepNext<T>(_ transform: (_ row: borrowing Row) throws -> T) throws -> T? {
+        let code = try SQLiteError.check(sqlite3_step(handle), permitting: [SQLITE_ROW, SQLITE_DONE])
+        guard code == SQLITE_ROW else {
+            return nil
+        }
+        return try transform(Row(accessingColumnsOf: self))
+    }
+
     func mapRowsUntilDone<T>(_ transform: (_ row: borrowing Row) throws -> T) throws -> [T] {
         var results = [T]()
         try stepUntilDone(handlingRows: {

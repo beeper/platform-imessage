@@ -309,6 +309,58 @@ public extension IMDatabase {
     }
 
     func renderedMessages(
+        in chatGUIDs: [GUID<Chat>],
+        relativeTo message: Message,
+        direction: DateOrdering,
+        limit: Int = 10
+    ) throws -> [Message] {
+        guard chatGUIDs.count > 1 else {
+            guard let first = chatGUIDs.first else { return [] }
+            return try renderedMessages(in: first, relativeTo: message, direction: direction, limit: limit)
+        }
+
+        let dateStatement = try cachedStatement(forEscapedSQL: """
+        SELECT cmj.message_date
+        FROM chat c
+        JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+        WHERE c.guid = ? AND cmj.message_id = ?
+        LIMIT 1
+        """)
+        var joinDate: Int64?
+        for chatGUID in chatGUIDs {
+            try dateStatement.reset()
+            try dateStatement.bind(chatGUID, message.id)
+            if let found = try dateStatement.compactMapRowsUntilDone({ try $0[0].optional(Int64.self) }).first {
+                joinDate = found
+                break
+            }
+        }
+        guard let anchorDate = joinDate ?? message.dateNanosecondsSinceReferenceDate else {
+            return []
+        }
+
+        var byID = [Int: Message]()
+        for chatGUID in chatGUIDs {
+            let messages = try renderedMessages(
+                in: chatGUID,
+                anchorDate: anchorDate,
+                anchorMessageID: message.id,
+                direction: direction,
+                limit: limit
+            )
+            for item in messages where byID[item.id] == nil {
+                byID[item.id] = item
+            }
+        }
+        let sorted = byID.values.sorted { lhs, rhs in
+            let leftKey = (lhs.dateNanosecondsSinceReferenceDate ?? 0, lhs.id)
+            let rightKey = (rhs.dateNanosecondsSinceReferenceDate ?? 0, rhs.id)
+            return direction == .newestFirst ? leftKey > rightKey : leftKey < rightKey
+        }
+        return Array(sorted.prefix(limit))
+    }
+
+    func renderedMessages(
         in chatGUID: GUID<Chat>,
         relativeTo message: Message,
         direction: DateOrdering,
@@ -329,6 +381,22 @@ public extension IMDatabase {
             return []
         }
 
+        return try renderedMessages(
+            in: chatGUID,
+            anchorDate: anchorDate,
+            anchorMessageID: message.id,
+            direction: direction,
+            limit: limit
+        )
+    }
+
+    private func renderedMessages(
+        in chatGUID: GUID<Chat>,
+        anchorDate: Int64,
+        anchorMessageID: Int,
+        direction: DateOrdering,
+        limit: Int
+    ) throws -> [Message] {
         let filters = try renderedMessageFilters()
 
         let boundOp = direction == .newestFirst ? "<=" : ">="
@@ -346,7 +414,7 @@ public extension IMDatabase {
         ORDER BY cmj.message_date \(kw), cmj.message_id \(kw)
         LIMIT ?
         """).reset()
-        try statement.bind(chatGUID, anchorDate, anchorDate, message.id, limit)
+        try statement.bind(chatGUID, anchorDate, anchorDate, anchorMessageID, limit)
 
         var result = [Message]()
         try statement.stepUntilDone { row in
