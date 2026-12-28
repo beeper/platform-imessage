@@ -103,6 +103,211 @@ public extension IMDatabase {
         return messages.values
     }
 
+    private func renderedMessageFilters() throws -> [String] {
+        let messageColumns = try tableColumns("message")
+        var filters = [
+            "m.item_type = 0",
+            "(m.associated_message_type IS NULL OR m.associated_message_type = 0)",
+        ]
+        if messageColumns.contains("is_empty") {
+            filters.append("COALESCE(m.is_empty, 0) = 0")
+        }
+        if messageColumns.contains("date_retracted") {
+            filters.append("COALESCE(m.date_retracted, 0) = 0")
+        }
+        if messageColumns.contains("was_detonated") {
+            filters.append("COALESCE(m.was_detonated, 0) = 0")
+        }
+        if messageColumns.contains("schedule_type") {
+            filters.append("COALESCE(m.schedule_type, 0) = 0")
+        }
+        return filters
+    }
+
+    func latestRenderedMessages(
+        in chatGUIDs: [GUID<Chat>],
+        limit: Int = 20
+    ) throws -> [Message] {
+        guard !chatGUIDs.isEmpty, limit > 0 else { return [] }
+        let filters = try renderedMessageFilters()
+        let statement = try cachedStatement(forEscapedSQL: """
+        \(messagesQuerySelection)
+        FROM chat c
+        CROSS JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+        CROSS JOIN message m ON m.ROWID = cmj.message_id
+        WHERE c.guid = ?
+          AND \(filters.joined(separator: " AND "))
+        ORDER BY cmj.message_date DESC, cmj.message_id DESC
+        LIMIT ?
+        """)
+
+        if chatGUIDs.count == 1 {
+            try statement.reset()
+            try statement.bind(chatGUIDs[0], limit)
+            var newestFirst = [Message]()
+            try statement.stepUntilDone { row in
+                newestFirst.append(try Message(row: row))
+            }
+            return newestFirst.reversed()
+        }
+
+        var byID = [Int: Message]()
+        for guid in chatGUIDs {
+            try statement.reset()
+            try statement.bind(guid, limit)
+            try statement.stepUntilDone { row in
+                let message = try Message(row: row)
+                byID[message.id] = message
+            }
+        }
+        let sorted = byID.values.sorted { lhs, rhs in
+            let lDate = lhs.dateNanosecondsSinceReferenceDate ?? 0
+            let rDate = rhs.dateNanosecondsSinceReferenceDate ?? 0
+            if lDate != rDate { return lDate < rDate }
+            return lhs.id < rhs.id
+        }
+        return Array(sorted.suffix(limit))
+    }
+
+    func renderedMessagesInThread(
+        originatorGUID: GUID<Message>,
+        in chatGUIDs: [GUID<Chat>],
+        limit: Int = 20
+    ) throws -> [Message] {
+        guard !chatGUIDs.isEmpty, limit > 0 else { return [] }
+        let filters = try renderedMessageFilters()
+        let allowed = Set(chatGUIDs)
+        var byID = [Int: Message]()
+
+        if let (originator, chatGUID) = try message(with: originatorGUID, withAttachments: false),
+           allowed.contains(chatGUID) {
+            byID[originator.id] = originator
+        }
+
+        let repliesStatement = try cachedStatement(forEscapedSQL: """
+        \(messagesQuerySelection)
+        FROM message m
+        INNER JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+        INNER JOIN chat c ON c.ROWID = cmj.chat_id
+        WHERE m.thread_originator_guid = ?
+          AND \(filters.joined(separator: " AND "))
+        ORDER BY cmj.message_date DESC, m.ROWID DESC
+        LIMIT ?
+        """)
+        try repliesStatement.reset()
+        try repliesStatement.bind(originatorGUID, limit)
+        try repliesStatement.stepUntilDone { row in
+            if let rawChatGUID = try row[0].optionalConverting(String.self),
+               allowed.contains(GUID<Chat>(rawChatGUID)) {
+                let message = try Message(row: row)
+                byID[message.id] = message
+            }
+        }
+
+        return byID.values.sorted { lhs, rhs in
+            let lDate = lhs.dateNanosecondsSinceReferenceDate ?? 0
+            let rDate = rhs.dateNanosecondsSinceReferenceDate ?? 0
+            if lDate != rDate { return lDate < rDate }
+            return lhs.id < rhs.id
+        }
+    }
+
+    func otherChatRenderedCandidates(
+        containingText needle: String,
+        isFromMe: Bool,
+        excludingChatGUIDs: Set<GUID<Chat>>,
+        limit: Int = 50,
+        tailMessagesPerChat: Int = 10,
+        recentRowWindow: Int = 10_000
+    ) throws -> [(chatGUID: GUID<Chat>, message: Message)] {
+        guard !needle.isEmpty, limit > 0 else { return [] }
+        let filters = try renderedMessageFilters()
+        let filterClause = filters.joined(separator: " AND ")
+        let isFromMeInt = isFromMe ? 1 : 0
+        let needleData = Data(needle.utf8)
+
+        var results = [(chatGUID: GUID<Chat>, message: Message)]()
+        var seenMessageIDs = Set<Int>()
+
+        if tailMessagesPerChat > 0 {
+            let chatsStatement = try cachedStatement(forEscapedSQL: "SELECT ROWID, guid FROM chat").reset()
+            var otherChats = [(rowID: Int, guid: GUID<Chat>)]()
+            try chatsStatement.stepUntilDone { row in
+                guard let rowID = try row[0].optional(Int.self),
+                      let rawGUID = try row[1].optional(String.self)?.nonEmpty
+                else { return }
+                let guid = GUID<Chat>(rawGUID)
+                if !excludingChatGUIDs.contains(guid) {
+                    otherChats.append((rowID, guid))
+                }
+            }
+
+            let tailStatement = try cachedStatement(forEscapedSQL: """
+            SELECT NULL, sub.ROWID, sub.guid, sub.balloon_bundle_id, sub.thread_originator_guid, sub.text, sub.attributedBody, sub.is_from_me, sub.is_sent, sub.date, sub.date_read, sub.message_summary_info
+            FROM (
+                SELECT m.ROWID, m.guid, m.balloon_bundle_id, m.thread_originator_guid, m.text, m.attributedBody, m.is_from_me, m.is_sent, m.date, m.date_read, m.message_summary_info
+                FROM chat_message_join cmj
+                CROSS JOIN message m ON m.ROWID = cmj.message_id
+                WHERE cmj.chat_id = ?
+                  AND \(filterClause)
+                ORDER BY cmj.message_date DESC, cmj.message_id DESC
+                LIMIT ?
+            ) sub
+            WHERE sub.is_from_me = ?
+              AND (
+                (sub.text IS NOT NULL AND instr(sub.text, ?) > 0)
+                OR (sub.attributedBody IS NOT NULL AND instr(sub.attributedBody, ?) > 0)
+              )
+            """)
+
+            for chat in otherChats {
+                guard results.count < limit else { return results }
+                try tailStatement.reset()
+                try tailStatement.bind(chat.rowID, tailMessagesPerChat, isFromMeInt, needle, needleData)
+                try tailStatement.stepUntilStopped { row in
+                    let message = try Message(row: row)
+                    if seenMessageIDs.insert(message.id).inserted {
+                        results.append((chat.guid, message))
+                    }
+                    return results.count < limit
+                }
+            }
+        }
+
+        guard results.count < limit, recentRowWindow > 0 else { return results }
+
+        let maxRowID = try lastMessageRowID()
+        let minRowID = max(0, maxRowID - recentRowWindow)
+        let recentStatement = try cachedStatement(forEscapedSQL: """
+        \(messagesQuerySelection)
+        FROM message m
+        CROSS JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+        CROSS JOIN chat c ON c.ROWID = cmj.chat_id
+        WHERE m.ROWID > ?
+          AND m.is_from_me = ?
+          AND (
+            (m.text IS NOT NULL AND instr(m.text, ?) > 0)
+            OR (m.attributedBody IS NOT NULL AND instr(m.attributedBody, ?) > 0)
+          )
+          AND \(filterClause)
+        ORDER BY m.ROWID DESC
+        """)
+        try recentStatement.reset()
+        try recentStatement.bind(minRowID, isFromMeInt, needle, needleData)
+
+        try recentStatement.stepUntilStopped { row in
+            guard let rawChatGUID = try row[0].optionalConverting(String.self) else { return true }
+            let chatGUID = GUID<Chat>(rawChatGUID)
+            guard !excludingChatGUIDs.contains(chatGUID) else { return true }
+            let message = try Message(row: row)
+            if seenMessageIDs.insert(message.id).inserted {
+                results.append((chatGUID, message))
+            }
+            return results.count < limit
+        }
+        return results
+    }
+
     func renderedMessages(
         in chatGUID: GUID<Chat>,
         relativeTo message: Message,
@@ -124,23 +329,7 @@ public extension IMDatabase {
             return []
         }
 
-        let messageColumns = try tableColumns("message")
-        var filters = [
-            "m.item_type = 0",
-            "(m.associated_message_type IS NULL OR m.associated_message_type = 0)",
-        ]
-        if messageColumns.contains("is_empty") {
-            filters.append("COALESCE(m.is_empty, 0) = 0")
-        }
-        if messageColumns.contains("date_retracted") {
-            filters.append("COALESCE(m.date_retracted, 0) = 0")
-        }
-        if messageColumns.contains("was_detonated") {
-            filters.append("COALESCE(m.was_detonated, 0) = 0")
-        }
-        if messageColumns.contains("schedule_type") {
-            filters.append("COALESCE(m.schedule_type, 0) = 0")
-        }
+        let filters = try renderedMessageFilters()
 
         let boundOp = direction == .newestFirst ? "<=" : ">="
         let op = direction == .newestFirst ? "<" : ">"

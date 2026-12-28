@@ -134,6 +134,44 @@ extension Contacts {
         format(contact: contact, style: .short) ?? format(contact: contact, style: .standard)
     }
 
+    func relatedAddresses(for emailOrPhoneNumber: String) -> [String] {
+        let isEmail = emailOrPhoneNumber.contains("@")
+        let predicate = isEmail
+            ? CNContact.predicateForContacts(matchingEmailAddress: emailOrPhoneNumber)
+            : CNContact.predicateForContacts(matching: CNPhoneNumber(stringValue: emailOrPhoneNumber))
+        let keys: [any CNKeyDescriptor] = [
+            CNContactEmailAddressesKey as CNKeyDescriptor,
+            CNContactPhoneNumbersKey as CNKeyDescriptor,
+        ]
+        let contacts = (try? store.unifiedContacts(matching: predicate, keysToFetch: keys)) ?? []
+        var addresses = Set<String>()
+        for contact in contacts {
+            for email in contact.emailAddresses {
+                if let value = (email.value as String).trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty {
+                    addresses.insert(value)
+                }
+            }
+            for phone in contact.phoneNumbers {
+                let raw = phone.value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.isEmpty else { continue }
+                addresses.insert(raw)
+                let stripped = String(raw.filter { $0.isNumber || $0 == "+" })
+                if !stripped.isEmpty {
+                    addresses.insert(stripped)
+                }
+                let digits = String(raw.filter(\.isNumber))
+                if digits.count >= 7 {
+                    addresses.insert(digits)
+                    addresses.insert("+\(digits)")
+                    if digits.count == 10 {
+                        addresses.insert("+1\(digits)")
+                    }
+                }
+            }
+        }
+        return Array(addresses)
+    }
+
     func fetchIDs(for emailOrPhoneNumber: String) -> Set<String> {
         if let identifiers = cache[emailOrPhoneNumber] {
             return identifiers

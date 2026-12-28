@@ -113,7 +113,7 @@ extension MessagesController {
         }
     }
 
-    private static func normalizedLinkHost(from raw: String?) -> String? {
+    static func normalizedLinkHost(from raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty else { return nil }
         let url = URL(string: trimmed).flatMap { $0.host != nil ? $0 : nil }
             ?? URL(string: "https://\(trimmed)")
@@ -124,7 +124,7 @@ extension MessagesController {
         return host.nonEmpty
     }
 
-    private static func cellMatcher(for message: Message, part: Message.Part?) -> MessageCellMatcher {
+    static func cellMatcher(for message: Message, part: Message.Part?) -> MessageCellMatcher {
         let rawText = (part?.attributedSubstring.string ?? message.text?.unwrappingSensitiveData())?
             .replacingOccurrences(of: "\u{fffc}", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -162,7 +162,7 @@ extension MessagesController {
         )
     }
 
-    private static func renderedParts(of message: Message) -> [MessageCellMatcher]? {
+    static func renderedParts(of message: Message) -> [MessageCellMatcher]? {
         let parts = message.parts
         if parts.isEmpty {
             let raw = message.text?.unwrappingSensitiveData()

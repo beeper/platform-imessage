@@ -196,7 +196,7 @@ final class MessagesAppElements {
         }
     }
 
-    private struct BubbleSnapshot {
+    struct BubbleSnapshot {
         let element: Accessibility.Element
         let description: String
         let isFromMe: Bool
@@ -232,17 +232,30 @@ final class MessagesAppElements {
         )
     }
 
-    private static func bubbleSnapshots(in transcriptView: Accessibility.Element) throws -> [BubbleSnapshot] {
-        try transcriptView.children().compactMap { container in
+    static func bubbleSnapshots(in transcriptView: Accessibility.Element, limit: Int? = nil) throws -> [BubbleSnapshot] {
+        func snapshot(for container: Accessibility.Element) -> BubbleSnapshot? {
             guard let description = try? container.localizedDescription(), !description.isEmpty,
                   let bubble = try? container.children[0],
                   (try? bubble.supportedActions().contains(where: isReactAction)) == true
             else { return nil }
             return bubbleSnapshot(bubble: bubble, containerDescription: description)
         }
+        let children = try transcriptView.children()
+        guard let limit else {
+            return children.compactMap(snapshot(for:))
+        }
+        guard limit > 0 else { return [] }
+        var reversedSnapshots = [BubbleSnapshot]()
+        reversedSnapshots.reserveCapacity(limit)
+        for container in children.reversed() {
+            guard let item = snapshot(for: container) else { continue }
+            reversedSnapshots.append(item)
+            if reversedSnapshots.count >= limit { break }
+        }
+        return reversedSnapshots.reversed()
     }
 
-    private static func matches(_ snapshot: BubbleSnapshot, matcher: MessageCellMatcher) -> Bool {
+    static func matches(_ snapshot: BubbleSnapshot, matcher: MessageCellMatcher) -> Bool {
         guard snapshot.isFromMe == matcher.isFromMe else { return false }
 
         switch matcher.kind {

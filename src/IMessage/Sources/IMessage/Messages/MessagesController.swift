@@ -218,8 +218,30 @@ final class MessagesController {
         (try? await elements.toFieldPopupButton) != nil
     }
 
+    private func isDeepLinkBodyApplied(_ deepLink: MessagesDeepLink?) async -> Bool {
+        guard let expectedBody = deepLink?.body, !expectedBody.isEmpty else { return true }
+        guard let field = try? await elements.messageBodyField,
+              let value = try? messageFieldValue(field),
+              !value.isEmpty
+        else { return false }
+        if value == expectedBody { return true }
+        let atCount = expectedBody.filter { $0 == "@" }.count
+        guard atCount > 0,
+              value.count >= expectedBody.count - atCount,
+              value.count <= expectedBody.count
+        else { return false }
+        return value.replacingOccurrences(of: "@", with: "") == expectedBody.replacingOccurrences(of: "@", with: "")
+    }
+
     // ignores the service (SMS or iMessage) and matches contact identifiers since it's merged in the UI
-    private func assertSelectedThread(threadID: String, since beganEnsuringThreadSelection: Date = Date(), labels threadLabels: Set<String>? = nil) async throws {
+    private func assertSelectedThread(
+        threadID: String,
+        since beganEnsuringThreadSelection: Date = Date(),
+        labels threadLabels: Set<String>? = nil,
+        deepLink: MessagesDeepLink? = nil,
+        resolveTranscriptContext: () -> TranscriptVerificationContext? = { nil },
+        transcriptCache: TranscriptVerificationCache = TranscriptVerificationCache()
+    ) async throws {
         let hashedThreadID = Hasher.thread.tokenizeRemembering(pii: threadID)
         guard Defaults.imessage.bool(forKey: DefaultsKeys.misfirePrevention) else {
             log.debug("NOT ensuring selected thread, misfire prevention is off: \(hashedThreadID)")
@@ -247,6 +269,7 @@ final class MessagesController {
 
         var attempt = 0
         var hasLoggedAboutStrategy = false
+        var lastTranscriptCheck: Date?
 
         try await retry(withTimeout: 1.2, interval: 0.05) {
             attempt += 1
@@ -289,6 +312,15 @@ final class MessagesController {
                     if await messagesSelected(threadID, labels: threadLabels, recordedBeforeOpening: true) {
                         log.warning("assertSelectedThread: Messages has the chat selected, accepting it without a change")
                         return
+                    }
+                    if await isDeepLinkBodyApplied(deepLink),
+                       lastTranscriptCheck.map({ Date().timeIntervalSince($0) >= 0.2 }) ?? true,
+                       let context = resolveTranscriptContext() {
+                        lastTranscriptCheck = Date()
+                        if await verifyTranscriptSelection(context: context, deepLink: deepLink, cache: transcriptCache) == .matched {
+                            log.warning("assertSelectedThread: Messages transcript matches the chat, accepting it without a change")
+                            return
+                        }
                     }
                 }
 
@@ -397,7 +429,12 @@ final class MessagesController {
         return selection.rowLabel == nil || selection.rowLabel == windowTitle || selection.rowName == windowTitle
     }
 
-    private func logSelectionMismatch(threadID: String, labels: Set<String>, recordedBeforeOpening: Bool) async {
+    private func logSelectionMismatch(
+        threadID: String,
+        labels: Set<String>?,
+        recordedBeforeOpening: Bool,
+        transcriptResult: TranscriptSelectionResult?
+    ) async {
         let now = await currentSelection()
         let titleKind = switch now.windowTitle {
         case nil: "none"
@@ -405,32 +442,121 @@ final class MessagesController {
         case Self.messagesAppName: "app name"
         default: "chat"
         }
-        log.error("Messages didn't switch to the chat: title predicted=\(now.windowTitle.map(labels.contains) ?? false) selection matches=\(selection(now, matches: labels)) last selected=\(messagesRecordsSelection(of: threadID)) recorded before opening=\(recordedBeforeOpening) title=\(titleKind) row=\(now.rowLabel != nil) row names title=\(now.rowLabel == now.windowTitle || now.rowName == now.windowTitle) composing=\(now.isComposing)")
+        let titlePredicted = labels.flatMap { set in now.windowTitle.map(set.contains) } ?? false
+        let selectionMatches = labels.map { selection(now, matches: $0) } ?? false
+        log.error("Messages didn't switch to the chat: title predicted=\(titlePredicted) selection matches=\(selectionMatches) last selected=\(messagesRecordsSelection(of: threadID)) recorded before opening=\(recordedBeforeOpening) title=\(titleKind) row=\(now.rowLabel != nil) row names title=\(now.rowLabel == now.windowTitle || now.rowName == now.windowTitle) composing=\(now.isComposing) transcript=\(transcriptResult?.rawValue ?? "skipped")")
+    }
+
+    private enum SelectionWaitMatch {
+        case titleAndRow
+        case transcript(rowVerified: Bool)
+        case none
     }
 
     private func waitForSelection(
         of threadLabels: Set<String>?,
         awayFrom before: ConversationSelection,
+        deepLink: MessagesDeepLink,
+        openedAt: Date,
+        resolveTranscriptContext: () -> TranscriptVerificationContext?,
+        transcriptCache: TranscriptVerificationCache,
+        preferRowMatch: Bool,
         timeout: TimeInterval = 1.5
-    ) async -> Bool {
+    ) async -> (match: SelectionWaitMatch, transcriptResult: TranscriptSelectionResult?) {
         let deadline = Date().addingTimeInterval(timeout)
+        var lastTranscriptCheck: Date?
+        var lastCheckedTitle: String?
+        var lastFocusSeen: Date?
+        var lastTranscriptResult: TranscriptSelectionResult?
+        var matchedDetailTitle: String?
+        var matchedDetailSince: Date?
+
         repeat {
             let now = await currentSelection()
             if let threadLabels {
-                if selection(now, matches: threadLabels) { return true }
+                if selection(now, matches: threadLabels) { return (.titleAndRow, lastTranscriptResult) }
                 if now.rowLabel == nil, let windowTitle = now.windowTitle,
                    selection(ConversationSelection(rowLabel: windowTitle, windowTitle: windowTitle), matches: threadLabels) {
-                    return true
+                    return (.titleAndRow, lastTranscriptResult)
                 }
             } else if now.rowName != before.rowName, let windowTitle = now.windowTitle,
                       !windowTitle.isEmpty, windowTitle != Self.messagesAppName,
                       now.rowLabel == nil || now.rowLabel == windowTitle || now.rowName == windowTitle || windowTitle != before.windowTitle {
-                return true
+                return (.titleAndRow, lastTranscriptResult)
             }
-            if now.isComposing, now != before { return true }
+            if now.isComposing, now != before { return (.titleAndRow, lastTranscriptResult) }
+
+            let hasChatWindow = !now.isComposing
+                && now.windowTitle?.isEmpty == false
+                && now.windowTitle != Self.messagesAppName
+            if hasChatWindow, let windowTitle = now.windowTitle {
+                if matchedDetailTitle == windowTitle {
+                    if now.rowLabel != nil, showsOneConversation(now) {
+                        return (.transcript(rowVerified: true), .matched)
+                    }
+                    if let matchedDetailSince, Date().timeIntervalSince(matchedDetailSince) >= 0.35 {
+                        return (.transcript(rowVerified: false), .matched)
+                    }
+                } else {
+                    matchedDetailTitle = nil
+                    matchedDetailSince = nil
+                    let currentTime = Date()
+                    let focusDate = lifecycleObserver.lastFocusedUIElementChange.read()
+                    let focusChangedSinceOpen = focusDate.map { $0 > openedAt } ?? false
+                    let titleChangedFromBefore = windowTitle != before.windowTitle
+                    let readyForTranscriptCheck = focusChangedSinceOpen
+                        || titleChangedFromBefore
+                        || currentTime.timeIntervalSince(openedAt) >= 0.25
+                    if readyForTranscriptCheck {
+                        let focusAdvanced = focusChangedSinceOpen && focusDate != lastFocusSeen
+                        let titleChanged = windowTitle != lastCheckedTitle
+                        let intervalElapsed = lastTranscriptCheck.map { currentTime.timeIntervalSince($0) >= 0.15 } ?? true
+                        if focusAdvanced || titleChanged || intervalElapsed,
+                           let context = resolveTranscriptContext() {
+                            lastTranscriptCheck = currentTime
+                            lastCheckedTitle = windowTitle
+                            lastFocusSeen = focusDate
+                            let result = await verifyTranscriptSelection(context: context, deepLink: deepLink, cache: transcriptCache)
+                            lastTranscriptResult = result
+                            if result == .matched {
+                                let rowVerified = now.rowLabel != nil && showsOneConversation(now)
+                                if rowVerified || !preferRowMatch {
+                                    return (.transcript(rowVerified: rowVerified), result)
+                                }
+                                matchedDetailTitle = windowTitle
+                                matchedDetailSince = currentTime
+                            }
+                        }
+                    }
+                }
+            } else {
+                matchedDetailTitle = nil
+                matchedDetailSince = nil
+            }
+
             try? await Task.sleep(forTimeInterval: 0.02)
         } while Date() < deadline
-        return false
+
+        if let matchedDetailTitle {
+            let now = await currentSelection()
+            if now.windowTitle == matchedDetailTitle, !now.isComposing {
+                let rowVerified = now.rowLabel != nil && showsOneConversation(now)
+                return (.transcript(rowVerified: rowVerified), .matched)
+            }
+        }
+
+        let now = await currentSelection()
+        if !now.isComposing, now.windowTitle?.isEmpty == false, now.windowTitle != Self.messagesAppName,
+           let context = resolveTranscriptContext() {
+            let result = await verifyTranscriptSelection(context: context, deepLink: deepLink, cache: transcriptCache)
+            lastTranscriptResult = result
+            if result == .matched {
+                let rowVerified = now.rowLabel != nil && showsOneConversation(now)
+                return (.transcript(rowVerified: rowVerified), result)
+            }
+        }
+
+        return (.none, lastTranscriptResult)
     }
 
     @discardableResult
@@ -444,31 +570,117 @@ final class MessagesController {
         let recordedBeforeOpening = messagesRecordsSelection(of: threadID)
         var openedAt = Date()
         try await openDeepLink(deepLink)
+
+        var resolvedContext: TranscriptVerificationContext?
+        var builtContext = false
+        let resolveContext: () -> TranscriptVerificationContext? = {
+            if !builtContext {
+                builtContext = true
+                resolvedContext = self.makeTranscriptVerificationContext(threadID: threadID, deepLink: deepLink)
+            }
+            return resolvedContext
+        }
+        let transcriptCache = TranscriptVerificationCache()
+
+        func accept(_ match: SelectionWaitMatch, deepLink activeLink: MessagesDeepLink, openedAt start: Date) async throws -> Bool? {
+            switch match {
+            case .titleAndRow:
+                try await assertSelectedThread(
+                    threadID: threadID,
+                    since: start,
+                    labels: threadLabels,
+                    deepLink: activeLink,
+                    resolveTranscriptContext: resolveContext,
+                    transcriptCache: transcriptCache
+                )
+                return true
+            case let .transcript(rowVerified):
+                log.debug("Messages selected the chat via transcript verification (rowVerified=\(rowVerified))")
+                try await assertSelectedThread(
+                    threadID: threadID,
+                    since: start,
+                    labels: threadLabels,
+                    deepLink: activeLink,
+                    resolveTranscriptContext: resolveContext,
+                    transcriptCache: transcriptCache
+                )
+                return rowVerified
+            case .none:
+                return nil
+            }
+        }
+
         if threadLabels == nil, recordedBeforeOpening,
            before.rowLabel == nil || before.rowLabel == before.windowTitle || before.rowName == before.windowTitle {
-            try await assertSelectedThread(threadID: threadID, since: openedAt)
+            try await assertSelectedThread(
+                threadID: threadID,
+                since: openedAt,
+                deepLink: deepLink,
+                resolveTranscriptContext: resolveContext,
+                transcriptCache: transcriptCache
+            )
             return true
         }
-        if await waitForSelection(of: threadLabels, awayFrom: before) {
-            try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
-            return true
+
+        var (waitMatch, lastTranscriptResult) = await waitForSelection(
+            of: threadLabels,
+            awayFrom: before,
+            deepLink: deepLink,
+            openedAt: openedAt,
+            resolveTranscriptContext: resolveContext,
+            transcriptCache: transcriptCache,
+            preferRowMatch: reopening
+        )
+
+        var didReopen = false
+        if case .transcript(rowVerified: false) = waitMatch, reopening {
+            log.warning("Messages selected the chat transcript without matching sidebar row, reopening it by chat id")
+            didReopen = true
+            openedAt = Date()
+            let reopenLink = try MessagesDeepLink(existingThreadID: threadID)
+            try await openDeepLink(reopenLink)
+            let (reopenMatch, reopenResult) = await waitForSelection(
+                of: threadLabels,
+                awayFrom: before,
+                deepLink: reopenLink,
+                openedAt: openedAt,
+                resolveTranscriptContext: resolveContext,
+                transcriptCache: transcriptCache,
+                preferRowMatch: true
+            )
+            lastTranscriptResult = reopenResult ?? lastTranscriptResult
+            if let verified = try await accept(reopenMatch, deepLink: reopenLink, openedAt: openedAt) {
+                return verified
+            }
+        } else if let verified = try await accept(waitMatch, deepLink: deepLink, openedAt: openedAt) {
+            return verified
         }
 
         if let threadLabels {
             if await !messagesSelected(threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening) {
-                guard reopening else {
-                    await logSelectionMismatch(threadID: threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening)
+                guard reopening, !didReopen else {
+                    await logSelectionMismatch(threadID: threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening, transcriptResult: lastTranscriptResult)
                     throw ErrorMessage("Messages didn't switch to the chat")
                 }
                 log.warning("Messages didn't select the chat, reopening it by chat id")
+                didReopen = true
                 openedAt = Date()
-                try await openDeepLink(try MessagesDeepLink(existingThreadID: threadID))
-                if await waitForSelection(of: threadLabels, awayFrom: before) {
-                    try await assertSelectedThread(threadID: threadID, since: openedAt, labels: threadLabels)
-                    return true
+                let reopenLink = try MessagesDeepLink(existingThreadID: threadID)
+                try await openDeepLink(reopenLink)
+                (waitMatch, lastTranscriptResult) = await waitForSelection(
+                    of: threadLabels,
+                    awayFrom: before,
+                    deepLink: reopenLink,
+                    openedAt: openedAt,
+                    resolveTranscriptContext: resolveContext,
+                    transcriptCache: transcriptCache,
+                    preferRowMatch: true
+                )
+                if let verified = try await accept(waitMatch, deepLink: reopenLink, openedAt: openedAt) {
+                    return verified
                 }
                 guard await messagesSelected(threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening) else {
-                    await logSelectionMismatch(threadID: threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening)
+                    await logSelectionMismatch(threadID: threadID, labels: threadLabels, recordedBeforeOpening: recordedBeforeOpening, transcriptResult: lastTranscriptResult)
                     throw ErrorMessage("Messages didn't switch to the chat")
                 }
             }
@@ -483,15 +695,28 @@ final class MessagesController {
            now.rowLabel == nil || now.rowLabel == now.windowTitle || now.rowName == now.windowTitle {
             return true
         }
-        guard reopening else { throw ErrorMessage("Messages didn't switch to the chat") }
-        log.warning("Messages didn't visibly switch chats, reopening the chat by id")
-        openedAt = Date()
-        try await openDeepLink(try MessagesDeepLink(existingThreadID: threadID))
-        guard await waitForSelection(of: nil, awayFrom: before) else {
+        guard reopening, !didReopen else {
+            await logSelectionMismatch(threadID: threadID, labels: nil, recordedBeforeOpening: recordedBeforeOpening, transcriptResult: lastTranscriptResult)
             throw ErrorMessage("Messages didn't switch to the chat")
         }
-        try await assertSelectedThread(threadID: threadID, since: openedAt)
-        return true
+        log.warning("Messages didn't visibly switch chats, reopening the chat by id")
+        openedAt = Date()
+        let reopenLink = try MessagesDeepLink(existingThreadID: threadID)
+        try await openDeepLink(reopenLink)
+        (waitMatch, lastTranscriptResult) = await waitForSelection(
+            of: nil,
+            awayFrom: before,
+            deepLink: reopenLink,
+            openedAt: openedAt,
+            resolveTranscriptContext: resolveContext,
+            transcriptCache: transcriptCache,
+            preferRowMatch: true
+        )
+        if let verified = try await accept(waitMatch, deepLink: reopenLink, openedAt: openedAt) {
+            return verified
+        }
+        await logSelectionMismatch(threadID: threadID, labels: nil, recordedBeforeOpening: recordedBeforeOpening, transcriptResult: lastTranscriptResult)
+        throw ErrorMessage("Messages didn't switch to the chat")
     }
 
     init(windowCoordinator suppliedCoordinator: WindowCoordinator? = nil, reportErrorMessage: @escaping (_ txt: String) -> Void) async throws {
@@ -1382,6 +1607,9 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                 try keyPresser.commandShiftU()
                 return "hotkey(mark-unread)"
             }
+            guard rowVerified else {
+                throw ErrorMessage("Messages didn't switch to the chat")
+            }
             let action = read ? ThreadAction.markAsRead : ThreadAction.markAsUnread
             if Defaults.isSelectedThreadCellPinned() {
                 try await triggerThreadCellAction(threadID: threadID, action: action)
@@ -1440,7 +1668,9 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         #endif
 
         try await withAutomation {
-            try await selectThread(threadID)
+            guard try await selectThread(threadID) else {
+                throw ErrorMessage("Messages didn't switch to the chat")
+            }
             try await triggerThreadCellAction(threadID: threadID, action: .delete)
             try await elements.alertSheetDeleteButton.press()
         }

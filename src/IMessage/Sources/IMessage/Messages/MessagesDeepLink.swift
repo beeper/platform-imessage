@@ -11,6 +11,25 @@ struct MessagesDeepLink {
     private let destination: Destination
     let targetThreadID: String?
 
+    var targetMessageGUID: String? {
+        if case let .message(guid, _, _) = destination { return guid }
+        return nil
+    }
+
+    var targetMessageOverlay: Bool {
+        if case let .message(_, _, overlay) = destination { return overlay == true }
+        return false
+    }
+
+    var body: String? {
+        switch destination {
+        case let .addresses(_, body), let .group(_, body):
+            return body
+        case .message:
+            return nil
+        }
+    }
+
     static let compose = MessagesDeepLink.addresses([], body: nil)
 
     init(threadID: String, body: String?) throws {
