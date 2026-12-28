@@ -60,6 +60,9 @@ private let queryCases: [QueryCase] = [
     QueryCase("chat(withGUID:)", budget: 2_000) { _ = try $0.chat(withGUID: smallChat) },
     QueryCase("latestMessageService huge chat", budget: 2_000) { _ = try $0.latestMessageService(chatRowID: Synthetic.hugeChatRowID) },
     QueryCase("handles(inChatWithGUID:)", budget: 2_000) { _ = try $0.handles(inChatWithGUID: hugeChat) },
+    QueryCase("siblingDirectChatGUIDs", budget: 2_000) {
+        _ = try $0.siblingDirectChatGUIDs(for: GUID(smallChat), additionalIdentifiers: ["chat-400"])
+    },
     QueryCase("allThreadGUIDs", budget: 5_000) { _ = try $0.allThreadGUIDs() },
     QueryCase("accountLogins", budget: 5_000) { _ = try $0.accountLogins() },
 
@@ -106,6 +109,18 @@ private let queryCases: [QueryCase] = [
     QueryCase("renderedMessages after, huge chat", budget: 3_000) {
         guard let (message, chatGUID) = try $0.message(with: GUID(Synthetic.messageGUID(count / 2)), withAttachments: false) else { return }
         _ = try $0.renderedMessages(in: chatGUID, relativeTo: message, direction: .oldestFirst, limit: 8)
+    },
+    QueryCase("latestRenderedMessages huge chat", budget: 5_000) {
+        _ = try $0.latestRenderedMessages(in: [GUID(hugeChat)], limit: 20)
+    },
+    QueryCase("renderedMessagesInThread huge chat", budget: 3_000) {
+        _ = try $0.renderedMessagesInThread(originatorGUID: GUID(Synthetic.messageGUID(count / 2)), in: [GUID(hugeChat)], limit: 20)
+    },
+    QueryCase("otherChatRenderedCandidates common text", budget: 35_000) {
+        _ = try $0.otherChatRenderedCandidates(containingText: "lorem", isFromMe: false, excludingChatGUIDs: [GUID(hugeChat)], limit: 50)
+    },
+    QueryCase("otherChatRenderedCandidates rare text", budget: 350_000) {
+        _ = try $0.otherChatRenderedCandidates(containingText: "needle", isFromMe: false, excludingChatGUIDs: [GUID(hugeChat)], limit: 50)
     },
 
     // Reactions and attachments

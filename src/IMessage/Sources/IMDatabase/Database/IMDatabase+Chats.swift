@@ -87,4 +87,77 @@ public extension IMDatabase {
             try Handle(rowid: row[0].expect(Int.self), id: row[1].expect(String.self))
         }
     }
+
+    func siblingDirectChatGUIDs(for chatGUID: GUID<Chat>, additionalIdentifiers: [String] = []) throws -> [GUID<Chat>] {
+        let infoStatement = try cachedStatement(forEscapedSQL: """
+        SELECT c.style, c.chat_identifier, h.person_centric_id
+        FROM chat c
+        LEFT JOIN chat_handle_join chj ON chj.chat_id = c.ROWID
+        LEFT JOIN handle h ON h.ROWID = chj.handle_id
+        WHERE c.guid = ?
+        LIMIT 1
+        """)
+        try infoStatement.reset()
+        try infoStatement.bind(chatGUID)
+
+        var style: Int?
+        var chatIdentifier: String?
+        var personCentricID: String?
+        try infoStatement.stepUntilDone { row in
+            style = try row[0].optional(Int.self)
+            chatIdentifier = try row[1].optional(String.self)?.nonEmpty
+            personCentricID = try row[2].optional(String.self)?.nonEmpty
+        }
+
+        var result = [chatGUID]
+        var seen: Set<GUID<Chat>> = [chatGUID]
+        guard style == 45 else { return result }
+
+        var identifiers = Set(additionalIdentifiers.compactMap(\.nonEmpty))
+        if let chatIdentifier {
+            identifiers.insert(chatIdentifier)
+        }
+
+        if !identifiers.isEmpty {
+            let byIdentifier = try cachedStatement(forEscapedSQL: """
+            SELECT guid
+            FROM chat
+            WHERE style = 45 AND chat_identifier = ?
+            """)
+            for identifier in identifiers.sorted() {
+                try byIdentifier.reset()
+                try byIdentifier.bind(identifier)
+                try byIdentifier.stepUntilDone { row in
+                    if let raw = try row[0].optional(String.self)?.nonEmpty {
+                        let guid = GUID<Chat>(raw)
+                        if seen.insert(guid).inserted {
+                            result.append(guid)
+                        }
+                    }
+                }
+            }
+        }
+
+        if let personCentricID {
+            let byPerson = try cachedStatement(forEscapedSQL: """
+            SELECT DISTINCT c.guid
+            FROM handle h
+            INNER JOIN chat_handle_join chj ON chj.handle_id = h.ROWID
+            INNER JOIN chat c ON c.ROWID = chj.chat_id
+            WHERE h.person_centric_id = ? AND c.style = 45
+            """)
+            try byPerson.reset()
+            try byPerson.bind(personCentricID)
+            try byPerson.stepUntilDone { row in
+                if let raw = try row[0].optional(String.self)?.nonEmpty {
+                    let guid = GUID<Chat>(raw)
+                    if seen.insert(guid).inserted {
+                        result.append(guid)
+                    }
+                }
+            }
+        }
+
+        return result
+    }
 }
