@@ -1,3 +1,5 @@
+import EmojiSPI
+
 struct ReactionSearchError: Error, CustomStringConvertible {
     let emoji: Character
     let underlying: Error
@@ -82,6 +84,16 @@ enum Reaction {
         self.init(emoji: emoji, supportsCustomEmojiReactions: isSequoiaOrUp)
     }
 
+    func matches(tapbackIdentifier identifier: String, allowBaseFallback: Bool = false) -> Bool {
+        switch self {
+        case let .custom(emoji):
+            CharacterPickerSearch.matchesExact(emoji, identifier)
+                || (allowBaseFallback && CharacterPickerSearch.matchesBase(emoji, identifier))
+        default:
+            identifier == id
+        }
+    }
+
     init?(emoji: Character, supportsCustomEmojiReactions: Bool) {
         if supportsCustomEmojiReactions {
             self = .custom(emoji: emoji)
@@ -90,7 +102,8 @@ enum Reaction {
 
         // Fall back to traditional Tapbacks on macOS versions that cannot
         // send custom emoji reactions.
-        switch emoji {
+        let base = String(emoji).withoutSkinToneModifiers.first ?? emoji
+        switch base {
         /* ❤️ */ case "\u{2764}", "\u{2764}\u{fe0f}": self = .heart
         /* 👍 */ case "\u{1f44d}": self = .like
         /* 👎 */ case "\u{1f44e}": self = .dislike
@@ -102,20 +115,8 @@ enum Reaction {
     }
 }
 
-enum EmojiSkinTone: String, CaseIterable, Hashable {
-    case light = "\u{1f3fb}"
-    case mediumLight = "\u{1f3fc}"
-    case medium = "\u{1f3fd}"
-    case mediumDark = "\u{1f3fe}"
-    case dark = "\u{1f3ff}"
-}
-
 extension String {
     var withoutSkinToneModifiers: String {
-        var stripped = self
-        for skinTone in EmojiSkinTone.allCases {
-            stripped = stripped.replacingOccurrences(of: skinTone.rawValue, with: "")
-        }
-        return stripped
+        CharacterPickerSearch.strippingSkinToneModifiers(self)
     }
 }

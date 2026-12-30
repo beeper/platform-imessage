@@ -83,6 +83,15 @@ public final class EMFEmojiToken {
         underlying = token
     }
 
+    public var baseString: String? {
+        let selector = Selector(("_baseString"))
+        guard let method = class_getInstanceMethod(type(of: underlying), selector),
+              let encoding = method_getTypeEncoding(method).map(String.init(cString:)),
+              encoding == "@16@0:8"
+        else { return nil }
+        return underlying.perform(selector)?.takeUnretainedValue() as? String
+    }
+
     public var supportsSkinToneVariants: Bool {
         get throws(SPIError) {
             // can't use perform because it doesn't return an object

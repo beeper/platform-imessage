@@ -445,13 +445,13 @@ final class MessagesAppElements {
     ///   - dumpOnError: If true, dumps the AX tree from `root` into the log when the element is not found
     ///   - root: The element to dump from on failure. Defaults to `app`.
     ///   - search: Closure that performs the actual lookup. Return `nil` or throw to indicate not found.
-    func find(
+    func find<T>(
         _ name: String,
         logTime: Bool = false,
         dumpOnError: Bool = false,
         in root: Accessibility.Element? = nil,
-        _ search: () async throws -> Accessibility.Element?
-    ) async throws -> Accessibility.Element {
+        _ search: () async throws -> T?
+    ) async throws -> T {
         let startTime = logTime ? Date() : nil
 
         defer {
@@ -850,6 +850,12 @@ final class MessagesAppElements {
         }
     }
 
+    struct CharacterPickerSearchMatch {
+        let element: Accessibility.Element
+        let position: Int
+        let isExactMatch: Bool
+    }
+
     static let characterPickerColumnsPerRow = 6
     private static let characterPickerMinFirstRowHeight: CGFloat = 36
     private static let characterPickerRowPitch: CGFloat = 48
@@ -869,24 +875,35 @@ final class MessagesAppElements {
         try await characterPickerTable(for: searchField).rows().count
     }
 
-    func characterPickerSearchResult(_ search: CharacterPickerSearch, searchField: Accessibility.Element) async throws -> Accessibility.Element {
+    func characterPickerSearchResult(_ search: CharacterPickerSearch, searchField: Accessibility.Element) async throws -> CharacterPickerSearchMatch {
         try await find("characterPickerSearchResult") {
+            guard ((try? searchField.value()) as? String) == search.query else { return nil }
             let table = try await characterPickerTable(for: searchField)
             let rows = try table.rows()
             guard rows.count == 1 else { return nil }
-            var unknowns = rows[0].recursiveChildren().lazy
-                .filter { (try? $0.role()) == Accessibility.Role.unknown }
-                .makeIterator()
-            if let first = unknowns.next() {
-                var result: Accessibility.Element? = first
-                for _ in 0..<search.position {
-                    result = unknowns.next()
-                    if result == nil { break }
+            var sawUnknown = false
+            var firstBaseMatch: CharacterPickerSearchMatch?
+            var index = 0
+            for element in rows[0].recursiveChildren() where (try? element.role()) == Accessibility.Role.unknown {
+                sawUnknown = true
+                if let description = try? element.localizedDescription() {
+                    if search.matchesExact(description) {
+                        return CharacterPickerSearchMatch(element: element, position: index, isExactMatch: true)
+                    }
+                    if search.matches(description) {
+                        let match = CharacterPickerSearchMatch(element: element, position: index, isExactMatch: false)
+                        if index == search.position {
+                            return match
+                        }
+                        if firstBaseMatch == nil {
+                            firstBaseMatch = match
+                        }
+                    }
                 }
-                guard let result,
-                      (try? result.localizedDescription()).map(search.matches) == true
-                else { return nil }
-                return result
+                index += 1
+            }
+            if sawUnknown {
+                return firstBaseMatch
             }
             guard !isTahoeOrUp else { return nil }
             let extraRows = search.position / Self.characterPickerColumnsPerRow
@@ -895,7 +912,7 @@ final class MessagesAppElements {
                   let height = try? cell.frame().height,
                   height >= minHeight
             else { return nil }
-            return cell
+            return CharacterPickerSearchMatch(element: cell, position: search.position, isExactMatch: false)
         }
     }
 
@@ -913,13 +930,18 @@ final class MessagesAppElements {
         let cellHeight = firstCell.flatMap { try? $0.frame().height }.map { "\(Int($0))" } ?? "?"
         var unknownCount = 0
         var positionMatched = false
+        var matchedPosition: Int?
         for element in firstRow.recursiveChildren() where (try? element.role()) == Accessibility.Role.unknown {
+            let matches = (try? element.localizedDescription()).map(search.matches) == true
             if unknownCount == search.position {
-                positionMatched = (try? element.localizedDescription()).map(search.matches) == true
+                positionMatched = matches
+            }
+            if matches, matchedPosition == nil {
+                matchedPosition = unknownCount
             }
             unknownCount += 1
         }
-        return "fieldMatchesQuery=\(fieldMatchesQuery) rows=\(rows.count) cellHeight=\(cellHeight) unknownCount=\(unknownCount) positionMatched=\(positionMatched)"
+        return "fieldMatchesQuery=\(fieldMatchesQuery) rows=\(rows.count) cellHeight=\(cellHeight) unknownCount=\(unknownCount) positionMatched=\(positionMatched) matchedPosition=\(matchedPosition.map(String.init) ?? "none")"
     }
 
     private func unfocusedCharacterPickerPopover() async throws -> Accessibility.Element? {
@@ -1042,10 +1064,31 @@ final class MessagesAppElements {
         ].joined(separator: " ")
     }
 
+    func skinTonePickerButton(for emoji: Character, baseEmoji: Character) -> Accessibility.Element? {
+        for window in allWindows {
+            let buttons = ((try? window.children()) ?? []).filter { (try? $0.role()) == Accessibility.Role.button }
+            let matching: [(element: Accessibility.Element, description: String)] = buttons.compactMap { button in
+                guard let description = try? button.localizedDescription(),
+                      CharacterPickerSearch.matchesBase(baseEmoji, description)
+                else { return nil }
+                return (button, description)
+            }
+            guard matching.count == 6, Set(matching.map(\.description)).count == 6 else { continue }
+            if let exact = matching.first(where: { CharacterPickerSearch.matchesExact(emoji, $0.description) }) {
+                return exact.element
+            }
+            if let untoned = matching.first(where: { CharacterPickerSearch.matchesExact(baseEmoji, $0.description) }) {
+                return untoned.element
+            }
+            return nil
+        }
+        return nil
+    }
+
     func twoPersonSkinToneResult(for emoji: Character) -> Accessibility.Element? {
         for window in allWindows {
             let buttons = ((try? window.children()) ?? []).filter { (try? $0.role()) == Accessibility.Role.button }
-            guard buttons.count == 12, buttons.allSatisfy({ (try? $0.localizedDescription()) == String(emoji) }) else { continue }
+            guard buttons.count == 12, buttons.allSatisfy({ (try? $0.localizedDescription()).map({ CharacterPickerSearch.matchesBase(emoji, $0) }) == true }) else { continue }
             let framed: [(element: Accessibility.Element, frame: CGRect)] = buttons.compactMap { button in
                 (try? button.frame()).map { (button, $0) }
             }

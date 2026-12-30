@@ -977,7 +977,19 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
     }
 
     private func directReactionAction(messageCell: Accessibility.Element, reaction: Reaction) throws -> Accessibility.Action? {
-        try customMessageAction(messageCell: messageCell, named: reaction.directActionTitle)
+        if case let .custom(emoji) = reaction {
+            return try messageCell.supportedActions().first { action in
+                guard let title = customActionTitle(action) else { return false }
+                return CharacterPickerSearch.matchesExact(emoji, title)
+            }
+        }
+        return try customMessageAction(messageCell: messageCell, named: reaction.directActionTitle)
+    }
+
+    private func customActionTitle(_ action: Accessibility.Action) -> String? {
+        let value = action.name.value
+        guard value.hasPrefix("Name:"), let newline = value.firstIndex(of: "\n") else { return nil }
+        return String(value[value.index(value.startIndex, offsetBy: 5)..<newline])
     }
 
     private func customMessageAction(messageCell: Accessibility.Element, named actionTitle: String) throws -> Accessibility.Action? {
@@ -1026,7 +1038,7 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
     private func closeCharacterPickerPopover(searchField: Accessibility.Element) async {
         let popover = try? searchField.parent()
-        for _ in 0..<2 {
+        for _ in 0..<3 {
             guard !Task.isCancelled, isCharacterPickerPopoverOpen(popover: popover) else { return }
             if ((try? searchField.value()) as? String)?.isEmpty == false {
                 try? searchField.value(assign: "")
@@ -1113,6 +1125,57 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
 
         try await openReactionPicker(messageCell: messageCell)
         try await elements.addCustomEmojiReactionButton.press()
+    }
+
+    private func tapbackPickerButton(for reaction: Reaction, on: Bool) async throws -> Accessibility.Element? {
+        let children = try await elements.tapbackPickerCollectionView.children()
+        if let exact = children.first(where: {
+            guard let identifier = try? $0.identifier() else { return false }
+            return reaction.matches(tapbackIdentifier: identifier)
+        }) {
+            return exact
+        }
+        guard !on else { return nil }
+        return children.first {
+            guard let identifier = try? $0.identifier(),
+                  (try? $0.isSelected()) == true
+            else { return false }
+            return reaction.matches(tapbackIdentifier: identifier, allowBaseFallback: true)
+        }
+    }
+
+    private func completeSkinToneSelection(
+        for emoji: Character,
+        baseEmoji: Character,
+        matchedExact: Bool,
+        searchField: Accessibility.Element
+    ) async throws {
+        let popover = try? searchField.parent()
+        let deadline = Date().addingTimeInterval(0.5)
+        while true {
+            try Task.checkCancellation()
+            if let button = elements.skinTonePickerButton(for: emoji, baseEmoji: baseEmoji) {
+                try button.press()
+                return
+            }
+            if let twoPersonResult = elements.twoPersonSkinToneResult(for: baseEmoji) {
+                try twoPersonResult.press()
+                return
+            }
+            if !isCharacterPickerPopoverOpen(popover: popover) {
+                if !matchedExact {
+                    log.notice("Messages committed saved skin tone variant instead of requested \"\(emoji)\"")
+                }
+                return
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            try await Task.sleep(forTimeInterval: min(0.05, remaining))
+        }
+        if isCharacterPickerPopoverOpen(popover: popover) {
+            log.notice("Skin tone picker buttons not found for \"\(emoji)\"; pressing Return for default variant")
+            try keyPresser.return()
+        }
     }
 
     private func threadCellAction(threadCell: Accessibility.Element, namePrefix: String) throws -> Accessibility.Action? {
@@ -1331,12 +1394,11 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                 var openedSearchField: Accessibility.Element?
                 do {
                     if case let .custom(emoji) = reaction, on {
-                        // TODO: support being able to pick a skin tone
                         let search: CharacterPickerSearch
                         let supportsSkinToneVariants: Bool
                         do {
                             search = try CharacterPickerSearch(finding: emoji)
-                            supportsSkinToneVariants = try EMFEmojiToken(character: emoji).supportsSkinToneVariants
+                            supportsSkinToneVariants = try EMFEmojiToken(character: search.baseEmoji).supportsSkinToneVariants
                         } catch {
                             throw ReactionSearchError(emoji: emoji, underlying: error)
                         }
@@ -1355,8 +1417,9 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             try await clearStaleCharacterPickerSearch(searchField: searchField)
                         }
                         try searchField.value(assign: search.query)
+                        let match: MessagesAppElements.CharacterPickerSearchMatch
                         do {
-                            _ = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
+                            match = try await retry(withTimeout: 3.0, interval: 0.05) { () async throws in
                                 try await elements.characterPickerSearchResult(search, searchField: searchField)
                             }
                         } catch let error as CancellationError {
@@ -1369,31 +1432,26 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                         // focus the matrix (tab also seems to work for this? full keyboard access needed maybe?)
                         try keyPresser.downArrow()
                         // 6 columns in the character picker matrix
-                        let (downArrows, rightArrows) = search.position.quotientAndRemainder(dividingBy: MessagesAppElements.characterPickerColumnsPerRow)
+                        let (downArrows, rightArrows) = match.position.quotientAndRemainder(dividingBy: MessagesAppElements.characterPickerColumnsPerRow)
                         // navigate to the emoji
                         for _ in 0..<downArrows { try keyPresser.downArrow(); try await Task.sleep(forTimeInterval: 0.05) }
                         for _ in 0..<rightArrows { try keyPresser.rightArrow(); try await Task.sleep(forTimeInterval: 0.05) }
                         try await Task.sleep(forTimeInterval: 0.1) // wait for selection
                         try keyPresser.return() // select
                         if supportsSkinToneVariants {
-                            try await Task.sleep(forTimeInterval: 0.2) // wait for skin tone picker to appear
-                            if let twoPersonResult = elements.twoPersonSkinToneResult(for: emoji) {
-                                try twoPersonResult.press()
-                            } else {
-                                try keyPresser.return() // always select default skin tone
-                            }
+                            try await completeSkinToneSelection(
+                                for: emoji,
+                                baseEmoji: search.baseEmoji,
+                                matchedExact: match.isExactMatch,
+                                searchField: searchField
+                            )
                         }
                         try await waitForCharacterPickerPopoverToClose(searchField: searchField)
                     } else {
                         try await openReactionPicker(messageCell: $0)
                         let btn = try await { () async throws -> Accessibility.Element in
                             if isSequoiaOrUp {
-                                return try await elements.tapbackPickerCollectionView.children()
-                                    .first {
-                                        // standard: "ha", "thumbsUp", etc. custom: emoji string
-                                        let identifier = try? $0.identifier()
-                                        return identifier == reaction.idOrEmoji
-                                    }
+                                return try await tapbackPickerButton(for: reaction, on: on)
                                     .orThrow(ErrorMessage("Could not find \(on ? "react" : "unreact") button"))
                             }
 
