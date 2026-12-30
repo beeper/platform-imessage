@@ -86,6 +86,13 @@
       }
     }
 
+    .restart-note {
+      font-size: 0.8em;
+      line-height: 1.4;
+      margin: 0 4px 16px;
+      color: rgba(var(--color-on-surface-rgb), 0.7);
+    }
+
     article {
       font-size: 14px;
       margin-bottom: 16px;
