@@ -159,9 +159,9 @@ struct Mapper {
             timestamp: sent,
             senderID: messageSenderID(for: messageRow, currentUserID: currentUserID),
             seen: nil,
-            isDelivered: messageRow.isDelivered == 1,
+            isDelivered: messageRow.isDelivered == 1 || messageRow.hasOutgoingReceipt,
             isSender: messageRow.isFromMe == 1,
-            isErrored: messageRow.error != 0,
+            isErrored: messageRow.error != 0 && !messageRow.hasOutgoingReceipt,
             threadID: messageRow.threadID,
             sortKey: sent,
             cursor: dates.sent.map(String.init),
@@ -171,6 +171,7 @@ struct Mapper {
             message.seen = .timestamp(seen)
         }
         if messageRow.isOutgoingSendCandidate,
+           !messageRow.hasOutgoingReceipt,
            messageRow.isSent == 0,
            messageRow.error == 0,
            Date().timeIntervalSince1970 * 1000 - Double(sent) < pendingSendStatusTimeout * 1000 {
