@@ -138,12 +138,14 @@ extension IMDatabase {
             )
         }
 
+        let topology = try groupThreadTopology()
         var updatedMessages: [UpdatedMessageChange] = []
         var unresolvedNewMessageRowIDs: [Int] = []
+        var seenClusteredRowIDs = Set<Int>()
         var timesWarnedAboutOrphanedMessage = 0
         updatedMessages.reserveCapacity(rows.count)
         for row in rows {
-            guard let guid = row.chatGUID else {
+            guard let rawGUID = row.chatGUID else {
                 // For whatever reason it's possible for messages to not be
                 // joinable with chats. Right now I have one of these for a SMS
                 // TOTP verification code, which might've been automatically
@@ -168,6 +170,14 @@ extension IMDatabase {
                     timesWarnedAboutOrphanedMessage += 1
                 }
                 continue
+            }
+
+            let guid: String
+            if let cluster = topology.clusterByGUID[rawGUID] {
+                guard seenClusteredRowIDs.insert(row.rowID).inserted else { continue }
+                guid = cluster.canonicalGUID
+            } else {
+                guid = rawGUID
             }
 
             updatedMessages.append(UpdatedMessageChange(

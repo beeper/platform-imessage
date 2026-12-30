@@ -16,8 +16,9 @@ enum ThreadMapper {
 
     static func mapThread(_ chat: MappedChatRow, context: Context) throws -> PlatformSDK.Thread {
         let guid = chat.guid
+        let threadGUID = chat.threadGUID
         let handleRows = context.handleRowsByChatRowID[chat.rowID] ?? []
-        let messages = context.latestMessagesByChatGUID[guid] ?? []
+        let messages = context.latestMessagesByChatGUID[threadGUID] ?? []
         let selfID = chat.lastAddressedHandle.flatMap(\.nonEmpty)
             ?? chat.accountLogin.map(mapAccountLogin).flatMap(\.nonEmpty)
             ?? context.currentUser.id
@@ -33,18 +34,19 @@ enum ThreadMapper {
         let isReadOnly = chat.state == 0 && chat.properties != nil
         let props = propertyListDictionary(chat.properties)
         let unreadCount = context.unreadCounts[chat.rowID] ?? 0
+        let isMuted = context.dndState.contains((isGroup ? chat.groupID : chat.chatIdentifier) ?? "")
         // Mirrors EventWatcher+Unreads.swift. Desktop computes unread state from
         // `isMarkedUnread || unreadCount > 0`.
         let isUnread = unreadCount > 0
         return PlatformSDK.Thread(
-            id: Hasher.thread.tokenizeRemembering(pii: guid),
+            id: Hasher.thread.tokenizeRemembering(pii: threadGUID),
             // Works around PAS's "map missing" behavior where the folder name
             // can otherwise be filled with the thread ID.
             folderName: "normal",
             title: chat.displayName,
             isUnread: isUnread,
             isReadOnly: isReadOnly,
-            mutedUntil: context.dndState.contains(isGroup ? (chat.groupID ?? "") : (chat.chatIdentifier ?? "")) ? "forever" : nil,
+            mutedUntil: isMuted ? "forever" : nil,
             type: isGroup ? .group : .single,
             timestamp: appleDateMilliseconds(chat.msgDate),
             imgURL: chatPhotoURL(props: props, accountID: context.accountID),
@@ -53,7 +55,7 @@ enum ThreadMapper {
             extra: isSMS(
                 guid: guid,
                 serviceName: chat.serviceName,
-                latestMessageService: context.latestMessageServicesByChatGUID[guid]
+                latestMessageService: context.latestMessageServicesByChatGUID[threadGUID]
             ) ? ["isSMS": true] : nil,
             unreadCount: unreadCount,
             isMarkedUnread: isUnread,

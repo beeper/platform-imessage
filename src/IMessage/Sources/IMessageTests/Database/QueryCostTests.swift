@@ -63,6 +63,20 @@ private let queryCases: [QueryCase] = [
     QueryCase("siblingDirectChatGUIDs", budget: 2_000) {
         _ = try $0.siblingDirectChatGUIDs(for: GUID(smallChat), additionalIdentifiers: ["chat-400"])
     },
+    QueryCase("siblingChatGUIDs", budget: 2_000) {
+        _ = try $0.siblingChatGUIDs(for: GUID(smallChat), additionalIdentifiers: ["chat-400"])
+    },
+    QueryCase("groupThreadTopology", budget: 2_000) { _ = try $0.groupThreadTopology() },
+    QueryCase("canonicalChatGUID", budget: 2_000) { _ = try $0.canonicalChatGUID(for: smallChat) },
+    QueryCase("activeChatGUID", budget: 2_000) { _ = try $0.activeChatGUID(for: smallChat) },
+    QueryCase("siblingGroupChatGUIDs", budget: 2_000) { _ = try $0.siblingGroupChatGUIDs(for: GUID(smallChat)) },
+    QueryCase("groupCluster", budget: 2_000) {
+        _ = try $0.groupCluster(forGUID: smallChat)
+        _ = try $0.groupCluster(forRowID: Synthetic.smallChatRowID)
+    },
+    QueryCase("groupThreadAliases", budget: 2_000) { _ = try $0.groupThreadAliases() },
+    QueryCase("groupAudience", budget: 2_000) { _ = try $0.groupAudience(forChatGUID: smallChat) },
+    QueryCase("activeGroupChatGUIDs", budget: 2_000) { _ = try $0.activeGroupChatGUIDs(among: [smallChat]) },
     QueryCase("allThreadGUIDs", budget: 5_000) { _ = try $0.allThreadGUIDs() },
     QueryCase("accountLogins", budget: 5_000) { _ = try $0.accountLogins() },
 

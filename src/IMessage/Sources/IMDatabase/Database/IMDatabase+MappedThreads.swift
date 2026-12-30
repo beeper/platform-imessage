@@ -1,6 +1,7 @@
 import SQLite
 
 public let mappedThreadsLimit = 25
+private let maxSQLHiddenRowIDBindings = 500
 
 public extension IMDatabase {
     func mappedThreadRows(
@@ -8,36 +9,81 @@ public extension IMDatabase {
         direction: MappedPageDirection?,
         limit: Int = mappedThreadsLimit
     ) throws -> [MappedChatRow] {
+        let topology = try groupThreadTopology()
         let chatColumns = try tableColumns("chat")
         let withCursor = cursor.flatMap { Int($0) }.map { (cursor: $0, direction: direction ?? .before) }
         let comparisonOperator = withCursor.map { $0.direction == .after ? ">" : "<" }
+        let hiddenRowIDs = topology.nonActiveMemberRowIDs
+        let filterHiddenInSQL = !hiddenRowIDs.isEmpty && hiddenRowIDs.count <= maxSQLHiddenRowIDBindings
+
         var sql = """
         SELECT
         \(chatSelectionSQL(chatColumns: chatColumns)),
         (SELECT MAX(message_date) FROM chat_message_join WHERE chat_id = chat.ROWID) AS msgDate
         FROM chat
         """
-        if let comparisonOperator {
-            sql += "\nWHERE msgDate \(comparisonOperator) ?"
+
+        var whereClauses = [String]()
+        var bindings = [any SQLiteBindable]()
+        if filterHiddenInSQL {
+            let placeholders = Array(repeating: "?", count: hiddenRowIDs.count).joined(separator: ", ")
+            whereClauses.append("chat.ROWID NOT IN (\(placeholders))")
+            bindings.append(contentsOf: hiddenRowIDs.map { $0 as any SQLiteBindable })
+        }
+        if let comparisonOperator, let withCursor {
+            whereClauses.append("msgDate \(comparisonOperator) ?")
+            bindings.append(withCursor.cursor)
         } else if try hasRecoverableMessageJoin() {
             // chat.db keeps the chat row when all its messages are in Recently Deleted;
             // hide those, but keep chats that never had messages.
-            sql += """
-
-            WHERE msgDate IS NOT NULL
-            OR NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join WHERE chat_id = chat.ROWID)
-            """
+            whereClauses.append("""
+            (msgDate IS NOT NULL
+            OR NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join WHERE chat_id = chat.ROWID))
+            """)
         }
-        sql += "\nORDER BY msgDate DESC\nLIMIT \(limit)"
+        if !whereClauses.isEmpty {
+            sql += "\nWHERE \(whereClauses.joined(separator: "\nAND "))"
+        }
+        sql += "\nORDER BY msgDate DESC"
+        if filterHiddenInSQL || hiddenRowIDs.isEmpty {
+            sql += "\nLIMIT \(limit)"
+        }
 
         let statement = try Statement.prepare(escapedSQL: sql, for: database)
-        if let withCursor {
-            try statement.bind(withCursor.cursor)
+        if !bindings.isEmpty {
+            try statement.bind(bindings)
         }
-        return try statement.mapRowsUntilDone(MappedChatRow.self)
+
+        var rows = [MappedChatRow]()
+        if !filterHiddenInSQL, !hiddenRowIDs.isEmpty {
+            let hiddenSet = Set(hiddenRowIDs)
+            let columns = MappedRowColumnIndexes(statement: statement)
+            try statement.stepUntilStopped { row in
+                var mapped = try MappedChatRow(row: row, columns: columns)
+                guard !hiddenSet.contains(mapped.rowID) else { return true }
+                if let cluster = topology.clusterByRowID[mapped.rowID] {
+                    mapped.applyCluster(cluster)
+                }
+                rows.append(mapped)
+                return rows.count < limit
+            }
+        } else {
+            rows = try statement.mapRowsUntilDone(MappedChatRow.self)
+            if !topology.isEmpty {
+                for index in rows.indices {
+                    if let cluster = topology.clusterByRowID[rows[index].rowID] {
+                        rows[index].applyCluster(cluster)
+                    }
+                }
+            }
+        }
+        return rows
     }
 
     func mappedThreadRow(guid: String) throws -> MappedChatRow? {
+        let topology = try groupThreadTopology()
+        let cluster = topology.clusterByGUID[guid]
+        let targetGUID = cluster?.activeGUID ?? guid
         let chatColumns = try tableColumns("chat")
         let sql = """
         SELECT
@@ -47,8 +93,14 @@ public extension IMDatabase {
         WHERE chat.guid = ?
         """
         let statement = try Statement.prepare(escapedSQL: sql, for: database)
-        try statement.bind(guid)
-        return try statement.mapRowsUntilDone(MappedChatRow.self).first
+        try statement.bind(targetGUID)
+        guard var row = try statement.mapRowsUntilDone(MappedChatRow.self).first else {
+            return nil
+        }
+        if let cluster {
+            row.applyCluster(cluster)
+        }
+        return row
     }
 
     func mappedExistingChatGUIDs(guids: [String]) throws -> [String] {
@@ -82,6 +134,25 @@ public extension IMDatabase {
 
     func mappedUnreadCounts(chatRowIDs: [Int]) throws -> [Int: Int] {
         guard !chatRowIDs.isEmpty else { return [:] }
+        let topology = try groupThreadTopology()
+        let singleRowIDs = chatRowIDs.filter { topology.clusterByRowID[$0] == nil }
+        let clusteredRowIDs = chatRowIDs.filter { topology.clusterByRowID[$0] != nil }
+
+        var counts = [Int: Int]()
+        if !singleRowIDs.isEmpty {
+            counts = try mappedSingletonUnreadCounts(chatRowIDs: singleRowIDs)
+        }
+        for rowID in clusteredRowIDs {
+            guard let cluster = topology.clusterByRowID[rowID] else { continue }
+            let unreadCount = try mappedClusterUnreadCount(memberRowIDs: cluster.memberRowIDs)
+            if unreadCount > 0 {
+                counts[rowID] = unreadCount
+            }
+        }
+        return counts
+    }
+
+    private func mappedSingletonUnreadCounts(chatRowIDs: [Int]) throws -> [Int: Int] {
         let placeholders = chatRowIDs.map { _ in "?" }.joined(separator: ", ")
         // Walk unread messages and look each one's chat up once. The unary plus
         // stops SQLite probing the join's primary key once per requested chat,
@@ -126,6 +197,76 @@ public extension IMDatabase {
         }.reduce(into: [:]) { result, pair in
             result[pair.0] = pair.1
         }
+    }
+
+    private func mappedClusterUnreadCount(memberRowIDs: [Int]) throws -> Int {
+        let latestReadStatement = try cachedStatement(forEscapedSQL: """
+        SELECT COALESCE(cm.message_date, 0), cm.message_id
+        FROM chat_message_join AS cm
+        CROSS JOIN message AS m ON m.ROWID = cm.message_id
+        WHERE cm.chat_id = ?
+          AND m.is_read = 1
+          AND \(unreadCandidatePredicateSQL)
+        ORDER BY cm.message_date DESC, cm.message_id DESC
+        LIMIT 1
+        """)
+
+        var watermark: (date: Int, messageID: Int)?
+        for memberRowID in memberRowIDs {
+            try latestReadStatement.reset()
+            try latestReadStatement.bind(memberRowID)
+            try latestReadStatement.stepUntilDone { row in
+                let candidate = (
+                    date: try row[0].expectConverting(Int.self),
+                    messageID: try row[1].expectConverting(Int.self)
+                )
+                if let current = watermark {
+                    if candidate > current {
+                        watermark = candidate
+                    }
+                } else {
+                    watermark = candidate
+                }
+            }
+        }
+
+        var unreadMessageIDs = Set<Int>()
+        if let watermark {
+            let unreadAfterWatermark = try cachedStatement(forEscapedSQL: """
+            SELECT cm.message_id
+            FROM chat_message_join AS cm
+            CROSS JOIN message AS m ON m.ROWID = cm.message_id
+            WHERE cm.chat_id = ?
+              AND cm.message_date >= ?
+              AND (COALESCE(cm.message_date, 0), cm.message_id) > (?, ?)
+              AND m.is_read = 0
+              AND \(unreadCandidatePredicateSQL)
+            """)
+            for memberRowID in memberRowIDs {
+                try unreadAfterWatermark.reset()
+                try unreadAfterWatermark.bind(memberRowID, watermark.date, watermark.date, watermark.messageID)
+                try unreadAfterWatermark.stepUntilDone { row in
+                    unreadMessageIDs.insert(try row[0].expectConverting(Int.self))
+                }
+            }
+        } else {
+            let unreadAll = try cachedStatement(forEscapedSQL: """
+            SELECT cm.message_id
+            FROM chat_message_join AS cm
+            CROSS JOIN message AS m ON m.ROWID = cm.message_id
+            WHERE cm.chat_id = ?
+              AND m.is_read = 0
+              AND \(unreadCandidatePredicateSQL)
+            """)
+            for memberRowID in memberRowIDs {
+                try unreadAll.reset()
+                try unreadAll.bind(memberRowID)
+                try unreadAll.stepUntilDone { row in
+                    unreadMessageIDs.insert(try row[0].expectConverting(Int.self))
+                }
+            }
+        }
+        return unreadMessageIDs.count
     }
 }
 

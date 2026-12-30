@@ -404,11 +404,14 @@ final class MessagesController {
               let dash = selected[..<semicolon].lastIndex(of: "-")
         else { return false }
         let selectedGUID = String(selected[selected.index(after: dash)...])
-        if selectedGUID == threadID { return true }
-        guard let (service, type, id) = splitThreadID(threadID),
-              let (selectedService, selectedType, selectedID) = splitThreadID(selectedGUID)
-        else { return false }
-        return selectedType == type && selectedID == id && (selectedService == "any" || service == "any")
+        let candidateGUIDs = (try? db.siblingGroupChatGUIDs(for: GUID<Chat>(stringLiteral: threadID)).map(\.description)) ?? [threadID]
+        return candidateGUIDs.contains { candidate in
+            if selectedGUID == candidate { return true }
+            guard let (service, type, id) = splitThreadID(candidate),
+                  let (selectedService, selectedType, selectedID) = splitThreadID(selectedGUID)
+            else { return false }
+            return selectedType == type && selectedID == id && (selectedService == "any" || service == "any")
+        }
     }
 
     private func messagesSelected(_ threadID: String, labels: Set<String>?, recordedBeforeOpening: Bool) async -> Bool {

@@ -47,6 +47,7 @@ public final class IMDatabase {
 
     private var statementCache = [String: Statement]()
     var tableColumnCache = [String: [String]]()
+    var cachedGroupThreadTopology: (dataVersion: Int, topology: GroupThreadTopology)?
 
     public init(messagesDataBaseURL: URL? = nil, createIndexes: Bool = false) throws {
         let messagesDataDirectory = messagesDataBaseURL ?? URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Messages/")

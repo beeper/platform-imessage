@@ -53,6 +53,8 @@ final class EventWatcher {
 
     /// Tracks the last known state of every chat.
     var chatStates = [String: TimestampedChatState]()
+    /// Tracks the last observed split-group cluster membership keyed by canonical GUID.
+    var lastGroupClustersByCanonical = [String: Set<String>]()
     var updatesCursor: MessageUpdatesCursor
     var pendingUnresolvedNewMessageRowIDs = OrderedDictionary<Int, Date>()
     var pendingMessageHydrationCandidates = OrderedDictionary<Int, PendingMessageHydrationCandidate>()
@@ -104,6 +106,7 @@ final class EventWatcher {
     func watchForever() async throws {
         try await withTaskCancellationHandler {
             chatStates = try db.chatStates().mapValues(TimestampedChatState.init)
+            lastGroupClustersByCanonical = Self.groupClusterMembersByCanonical(from: try db.groupThreadTopology())
             do {
                 try seedPendingSendStatusCandidates()
             } catch {

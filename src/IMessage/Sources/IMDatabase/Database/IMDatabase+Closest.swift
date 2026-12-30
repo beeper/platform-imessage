@@ -68,6 +68,13 @@ public extension IMDatabase {
     func findClosestSelectablePart(
         from target: Message.Part, parentMessage message: Message, in chat: GUID<Chat>
     ) throws -> ClosestMessagePart? {
+        try findClosestSelectablePart(from: target, parentMessage: message, in: [chat])
+    }
+
+    func findClosestSelectablePart(
+        from target: Message.Part, parentMessage message: Message, in chats: [GUID<Chat>]
+    ) throws -> ClosestMessagePart? {
+        guard !chats.isEmpty else { return nil }
         guard !target.isSelectable else {
             log.warning(
                 "tried to find closest selectable part relative to part that's already selectable, returning as-is"
@@ -110,17 +117,34 @@ public extension IMDatabase {
             )
         }
 
+        let mergedMessages: (MessageQueryFilter, DateOrdering, Int) throws -> [Message] = { filter, order, limit in
+            if chats.count == 1 {
+                return Array(try self.messages(in: chats[0], filter: filter, order: order, limit: limit))
+            }
+            var byID = [Int: Message]()
+            for chatGUID in chats {
+                for item in try self.messages(in: chatGUID, filter: filter, order: order, limit: limit) where byID[item.id] == nil {
+                    byID[item.id] = item
+                }
+            }
+            let sorted = byID.values.sorted { lhs, rhs in
+                let leftKey = (lhs.dateNanosecondsSinceReferenceDate ?? 0, lhs.id)
+                let rightKey = (rhs.dateNanosecondsSinceReferenceDate ?? 0, rhs.id)
+                return order == .newestFirst ? leftKey > rightKey : leftKey < rightKey
+            }
+            return Array(sorted.prefix(limit))
+        }
+
         do {
             let searchRange = 15
 
             // Since we intend to find a selectable part that's as close to the target as possible, reverse the part ordering
             // for the messages above our target so that we _always_ move "upwards". Otherwise, we'd enumerate message parts
             // by their normal ordering within each message.
-            let messagesBefore = try messages(
-                in: chat,
-                filter: .before(nanosecondsSinceReferenceDate: targetDateNanoseconds),
-                order: .newestFirst,
-                limit: searchRange
+            let messagesBefore = try mergedMessages(
+                .before(nanosecondsSinceReferenceDate: targetDateNanoseconds),
+                .newestFirst,
+                searchRange
             )
             let partsBeforeWithinSelf = parts.filter { $0.index < target.index }.reversed()
             let partsBefore =
@@ -129,11 +153,10 @@ public extension IMDatabase {
                 return hit
             }
 
-            let messagesAfter = try messages(
-                in: chat,
-                filter: .after(nanosecondsSinceReferenceDate: targetDateNanoseconds),
-                order: .oldestFirst,
-                limit: searchRange
+            let messagesAfter = try mergedMessages(
+                .after(nanosecondsSinceReferenceDate: targetDateNanoseconds),
+                .oldestFirst,
+                searchRange
             )
             let partsAfterWithinSelf = parts.filter { $0.index > target.index }
             let partsAfter = Array(partsAfterWithinSelf) + messagesAfter.flatMap(\.parts)

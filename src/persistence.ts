@@ -160,6 +160,51 @@ export class Persistence {
     this.invalidateSavedData()
   }
 
+  /**
+   * Migrates persisted properties from an absorbed sibling thread ID onto its
+   * canonical thread ID without overwriting existing canonical entries.
+   */
+  mergeThread(fromThreadID: string, toThreadID: string): boolean {
+    if (fromThreadID === toThreadID) return false
+    const source = this.data[fromThreadID]
+    if (!source) return false
+
+    const target: PersistedThreadProps = { ...(this.data[toThreadID] ?? {}) }
+    if (source.pin) target.pin = true
+    if (source.lowPriority) target.lowPriority = true
+    if (!target.reminder && source.reminder) target.reminder = source.reminder
+    if (source.archive) {
+      if (!target.archive || source.archive.archivedAt > target.archive.archivedAt) {
+        const unsent = new Set([
+          ...(target.archive?.unsentMessageIDs ?? []),
+          ...(source.archive.unsentMessageIDs ?? []),
+        ])
+        target.archive = {
+          ...source.archive,
+          ...(unsent.size > 0 ? { unsentMessageIDs: [...unsent] } : {}),
+        }
+      } else if (source.archive.unsentMessageIDs?.length) {
+        const unsent = new Set([
+          ...(target.archive.unsentMessageIDs ?? []),
+          ...source.archive.unsentMessageIDs,
+        ])
+        target.archive = { ...target.archive, unsentMessageIDs: [...unsent] }
+      }
+    }
+    if (source.transcriptions) {
+      target.transcriptions = {
+        ...source.transcriptions,
+        ...(target.transcriptions ?? {}),
+      }
+    }
+
+    texts.log(`imsg/persistence: migrating persisted props from ${fromThreadID} to ${toThreadID}`)
+    this.data[toThreadID] = target
+    delete this.data[fromThreadID]
+    this.invalidateSavedData()
+    return true
+  }
+
   getTranscription(threadID: string, messageID: MessageID): TranscriptionResult | undefined {
     return this.data[threadID]?.transcriptions?.[messageID]
   }

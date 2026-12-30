@@ -10,10 +10,16 @@ private func traceUnreads(_ message: @autoclosure () -> Logger.Message) {
 }
 
 extension EventWatcher {
+    static func groupClusterMembersByCanonical(from topology: GroupThreadTopology) -> [String: Set<String>] {
+        Dictionary(uniqueKeysWithValues: topology.clusters.map { ($0.canonicalGUID, Set($0.memberGUIDs)) })
+    }
+
     /// Diffs current chat states against the previous snapshot and returns events for any changes.
     func diffChatStates() throws -> [ServerEvent] {
         // Grab the latest set, and remember it for the next database change.
         let currentChatStates: [String: ChatState] = try db.chatStates()
+        let topology = try db.groupThreadTopology()
+        let currentClustersByCanonical = Self.groupClusterMembersByCanonical(from: topology)
 
         var eventsToSend = [ServerEvent]()
         var changes = 0
@@ -90,14 +96,38 @@ extension EventWatcher {
 
         traceUnreads("\(changes) unread state(s) changed this time around")
 
-        // Detect chats that were deleted from iMessage since the last database change.
-        let deletedChats = chatStates.keys.filter { currentChatStates[$0] == nil }
-        let deletedThreadIDs = deletedChats.map { chatGUID -> String in
+        var threadsNeedingMessageRefresh = Set<String>()
+        for (canonicalGUID, currentMembers) in currentClustersByCanonical {
+            if let previousMembers = lastGroupClustersByCanonical[canonicalGUID] {
+                if previousMembers != currentMembers {
+                    threadsNeedingMessageRefresh.insert(canonicalGUID)
+                }
+            } else if currentMembers.contains(where: { chatStates[$0] != nil }) {
+                threadsNeedingMessageRefresh.insert(canonicalGUID)
+            }
+        }
+        for (previousCanonical, _) in lastGroupClustersByCanonical where currentClustersByCanonical[previousCanonical] == nil {
+            if currentChatStates[previousCanonical] != nil {
+                threadsNeedingMessageRefresh.insert(previousCanonical)
+            }
+        }
+
+        // Detect chats that were deleted from iMessage (or absorbed into a group
+        // cluster) since the last database change.
+        let disappearedChats = chatStates.keys.filter { currentChatStates[$0] == nil }
+        let deletedThreadIDs = disappearedChats.map { chatGUID -> String in
             let hashedThreadID = Hasher.thread.tokenizeRemembering(pii: chatGUID)
             chatStates.removeValue(forKey: chatGUID)
-            log.info("chat \(hashedThreadID) was deleted from iMessage")
+            if let cluster = topology.clusterByGUID[chatGUID], cluster.canonicalGUID != chatGUID {
+                threadsNeedingMessageRefresh.insert(cluster.canonicalGUID)
+                log.info("chat \(hashedThreadID) was merged into group cluster \(Hasher.thread.tokenizeRemembering(pii: cluster.canonicalGUID))")
+            } else {
+                log.info("chat \(hashedThreadID) was deleted from iMessage")
+            }
             return hashedThreadID
         }
+
+        lastGroupClustersByCanonical = currentClustersByCanonical
 
         if !deletedThreadIDs.isEmpty {
             eventsToSend.append(
@@ -105,6 +135,11 @@ extension EventWatcher {
                     ids: deletedThreadIDs
                 )
             )
+        }
+
+        for canonicalGUID in threadsNeedingMessageRefresh.sorted() where currentChatStates[canonicalGUID] != nil {
+            let hashedCanonicalID = Hasher.thread.tokenizeRemembering(pii: canonicalGUID)
+            eventsToSend.append(ServerEvent.refreshMessagesInThread(id: hashedCanonicalID))
         }
 
         return eventsToSend

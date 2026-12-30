@@ -88,6 +88,14 @@ public extension IMDatabase {
         }
     }
 
+    func siblingChatGUIDs(for chatGUID: GUID<Chat>, additionalIdentifiers: [String] = []) throws -> [GUID<Chat>] {
+        let groupSiblings = try siblingGroupChatGUIDs(for: chatGUID)
+        if groupSiblings.count > 1 {
+            return groupSiblings
+        }
+        return try siblingDirectChatGUIDs(for: chatGUID, additionalIdentifiers: additionalIdentifiers)
+    }
+
     func siblingDirectChatGUIDs(for chatGUID: GUID<Chat>, additionalIdentifiers: [String] = []) throws -> [GUID<Chat>] {
         let infoStatement = try cachedStatement(forEscapedSQL: """
         SELECT c.style, c.chat_identifier, h.person_centric_id

@@ -41,6 +41,8 @@ public extension MappedMessageRow {
         roomName = object.string("room_name")
         participantID = object.string("participantID")
         otherID = object.string("otherID")
+        participantPersonCentricID = object.string("participantPersonCentricID")
+        otherPersonCentricID = object.string("otherPersonCentricID")
     }
 
     var object: [String: Any] {
@@ -161,6 +163,7 @@ public extension MappedReactionMessageRow {
         associatedMessageGUID = try object.requiredString("associated_message_guid", row: Self.self)
         associatedMessageEmoji = object.string("associated_message_emoji")
         participantID = object.string("participantID")
+        participantPersonCentricID = object.string("participantPersonCentricID")
     }
 
     var object: [String: Any] {

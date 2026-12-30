@@ -64,6 +64,7 @@ public extension IMDatabase {
     }
 
     func sentMessageIDs(since rowID: Int, reactionsOnly: Bool = false) throws -> [(rowID: Int, guid: String, threadID: String?)] {
+        let topology = try groupThreadTopology()
         let messageTypeClause = reactionsOnly ? """
         AND m.associated_message_type BETWEEN \(reactionAssociatedMessageTypeLowerBound) AND \(reactionAssociatedMessageTypeUpperBound)
         """ : """
@@ -85,11 +86,14 @@ public extension IMDatabase {
                   let guid = try row[1].optionalConverting(String.self) else {
                 return nil
             }
-            return (rowID, guid, try row[2].optional(String.self))
+            let rawThreadID = try row[2].optional(String.self)
+            let threadID = rawThreadID.map { topology.canonicalGUID(for: $0) }
+            return (rowID, guid, threadID)
         }
     }
 
     func threadIDForMessage(rowID: Int) throws -> String? {
+        let topology = try groupThreadTopology()
         let statement = try cachedStatement(forEscapedSQL: """
         SELECT t.guid
         FROM message AS m
@@ -98,9 +102,10 @@ public extension IMDatabase {
         WHERE m.ROWID = ?
         """).reset()
         try statement.bind(rowID)
-        return try statement.compactMapRowsUntilDone { row in
+        let rawGUID = try statement.compactMapRowsUntilDone { row in
             try row[0].optionalConverting(String.self)
         }.first
+        return rawGUID.map { topology.canonicalGUID(for: $0) }
     }
 
     func allThreadGUIDs() throws -> [String] {
@@ -116,10 +121,15 @@ public extension IMDatabase {
         direction: MappedPageDirection?,
         limit: Int = 20
     ) throws -> [MappedMessageRow] {
-        let messageColumns = try tableColumns("message")
-        let withCursor = cursor.flatMap { Int($0) }.map { (cursor: $0, direction: direction ?? .before) }
-        let isAfter = withCursor?.direction == .after
-        let order = isAfter ? "ASC" : "DESC"
+        let topology = try groupThreadTopology()
+        if let cluster = topology.clusterByGUID[chatGUID] {
+            return try mappedClusterMessageRows(
+                cluster: cluster,
+                cursor: cursor,
+                direction: direction,
+                limit: limit
+            )
+        }
 
         // The historical query filtered by chat guid after starting from
         // `message ORDER BY date`. On large databases that can walk a huge
@@ -128,6 +138,55 @@ public extension IMDatabase {
         guard let chatRowID = try mappedChatRowID(guid: chatGUID) else {
             return []
         }
+
+        return try mappedMessageRowsForSingleChat(
+            chatRowID: chatRowID,
+            cursor: cursor,
+            direction: direction,
+            limit: limit
+        )
+    }
+
+    private func mappedClusterMessageRows(
+        cluster: GroupThreadCluster,
+        cursor: String?,
+        direction: MappedPageDirection?,
+        limit: Int
+    ) throws -> [MappedMessageRow] {
+        let isAfter = cursor.flatMap { Int($0) } != nil && (direction ?? .before) == .after
+        var rowsByMessageRowID = [Int: MappedMessageRow]()
+        for memberRowID in cluster.memberRowIDs {
+            let memberRows = try mappedMessageRowsForSingleChat(
+                chatRowID: memberRowID,
+                cursor: cursor,
+                direction: direction,
+                limit: limit
+            )
+            for var row in memberRows {
+                if rowsByMessageRowID[row.rowID] == nil {
+                    row.applyCluster(cluster)
+                    rowsByMessageRowID[row.rowID] = row
+                }
+            }
+        }
+        let sorted = rowsByMessageRowID.values.sorted { lhs, rhs in
+            let leftKey = (lhs.date ?? 0, lhs.rowID)
+            let rightKey = (rhs.date ?? 0, rhs.rowID)
+            return isAfter ? leftKey < rightKey : leftKey > rightKey
+        }
+        return Array(sorted.prefix(limit))
+    }
+
+    private func mappedMessageRowsForSingleChat(
+        chatRowID: Int,
+        cursor: String?,
+        direction: MappedPageDirection?,
+        limit: Int
+    ) throws -> [MappedMessageRow] {
+        let messageColumns = try tableColumns("message")
+        let withCursor = cursor.flatMap { Int($0) }.map { (cursor: $0, direction: direction ?? .before) }
+        let isAfter = withCursor?.direction == .after
+        let order = isAfter ? "ASC" : "DESC"
 
         var source = "chat_message_join"
         var cursorClause = ""
@@ -185,9 +244,24 @@ public extension IMDatabase {
     }
 
     func mappedMessageRow(guid: String, inChat chatGUID: String) throws -> MappedMessageRow? {
+        let topology = try groupThreadTopology()
+        if let cluster = topology.clusterByGUID[chatGUID] {
+            for memberRowID in cluster.memberRowIDs {
+                if var row = try mappedMessageRow(guid: guid, inChatRowID: memberRowID) {
+                    row.applyCluster(cluster)
+                    return row
+                }
+            }
+            return nil
+        }
+
         guard let chatRowID = try mappedChatRowID(guid: chatGUID) else {
             return nil
         }
+        return try mappedMessageRow(guid: guid, inChatRowID: chatRowID)
+    }
+
+    private func mappedMessageRow(guid: String, inChatRowID chatRowID: Int) throws -> MappedMessageRow? {
         let messageColumns = try tableColumns("message")
         let statement = try cachedStatement(forEscapedSQL: """
         SELECT
@@ -204,12 +278,79 @@ public extension IMDatabase {
     }
 
     func mappedLatestVisibleMessageRow(in chatGUID: String? = nil, offset: Int, ownedOnly: Bool = false) throws -> MappedMessageRow? {
+        guard offset >= 0 else { return nil }
+        let topology = try groupThreadTopology()
+        if let chatGUID, let cluster = topology.clusterByGUID[chatGUID] {
+            var rowsByMessageRowID = [Int: MappedMessageRow]()
+            for memberRowID in cluster.memberRowIDs {
+                let rows = try mappedVisibleMessageRows(inChatRowID: memberRowID, limit: offset + 1, offset: 0, ownedOnly: ownedOnly)
+                for var row in rows where rowsByMessageRowID[row.rowID] == nil {
+                    row.applyCluster(cluster)
+                    rowsByMessageRowID[row.rowID] = row
+                }
+            }
+            let sorted = rowsByMessageRowID.values.sorted { ($0.date ?? 0, $0.rowID) > ($1.date ?? 0, $1.rowID) }
+            return offset < sorted.count ? sorted[offset] : nil
+        }
+
         let chatRowID = try chatGUID.flatMap { try mappedChatRowID(guid: $0) }
         if chatGUID != nil, chatRowID == nil {
             return nil
         }
 
+        if chatRowID == nil, !topology.isEmpty {
+            return try mappedGlobalLatestVisibleMessageRow(offset: offset, ownedOnly: ownedOnly, topology: topology)
+        }
+
+        guard var row = try mappedVisibleMessageRows(inChatRowID: chatRowID, limit: 1, offset: offset, ownedOnly: ownedOnly).first else {
+            return nil
+        }
+        if let rawThreadID = row.threadID, let cluster = topology.clusterByGUID[rawThreadID] {
+            row.applyCluster(cluster)
+        }
+        return row
+    }
+
+    private func mappedGlobalLatestVisibleMessageRow(
+        offset: Int,
+        ownedOnly: Bool,
+        topology: GroupThreadTopology
+    ) throws -> MappedMessageRow? {
         let messageColumns = try tableColumns("message")
+        let whereClauses = visibleMessageWhereClauses(chatRowID: nil, ownedOnly: ownedOnly, messageColumns: messageColumns)
+        let sql = """
+        SELECT
+        \(messageSelectionSQL(messageColumns: messageColumns))
+        \(messageJoinsFromMessageByDate)
+        WHERE \(whereClauses.joined(separator: " AND "))
+        ORDER BY m.date DESC, m.ROWID DESC
+        """
+        let statement = try cachedStatement(forEscapedSQL: sql).reset()
+        let columns = MappedRowColumnIndexes(statement: statement)
+        var seenRowIDs = Set<Int>()
+        var result: MappedMessageRow?
+        try statement.stepUntilStopped { row in
+            var mapped = try MappedMessageRow(row: row, columns: columns)
+            guard seenRowIDs.insert(mapped.rowID).inserted else {
+                return true
+            }
+            if seenRowIDs.count - 1 == offset {
+                if let rawThreadID = mapped.threadID, let cluster = topology.clusterByGUID[rawThreadID] {
+                    mapped.applyCluster(cluster)
+                }
+                result = mapped
+                return false
+            }
+            return true
+        }
+        return result
+    }
+
+    private func visibleMessageWhereClauses(
+        chatRowID: Int?,
+        ownedOnly: Bool,
+        messageColumns: [String]
+    ) -> [String] {
         var whereClauses = [String]()
         if chatRowID != nil {
             whereClauses.append("cmj.chat_id = ?")
@@ -228,6 +369,17 @@ public extension IMDatabase {
         if messageColumns.contains("was_detonated") {
             whereClauses.append("COALESCE(m.was_detonated, 0) = 0")
         }
+        return whereClauses
+    }
+
+    private func mappedVisibleMessageRows(
+        inChatRowID chatRowID: Int?,
+        limit: Int,
+        offset: Int,
+        ownedOnly: Bool
+    ) throws -> [MappedMessageRow] {
+        let messageColumns = try tableColumns("message")
+        let whereClauses = visibleMessageWhereClauses(chatRowID: chatRowID, ownedOnly: ownedOnly, messageColumns: messageColumns)
         let scoped = chatRowID != nil
         let sql = """
         SELECT
@@ -235,15 +387,15 @@ public extension IMDatabase {
         \(scoped ? "FROM chat_message_join AS cmj\n\(messageJoinsFromChatMessageJoin)" : messageJoinsFromMessageByDate)
         WHERE \(whereClauses.joined(separator: " AND "))
         ORDER BY \(scoped ? "cmj.message_date DESC, cmj.message_id DESC" : "m.date DESC, m.ROWID DESC")
-        LIMIT 1 OFFSET ?
+        LIMIT ? OFFSET ?
         """
         let statement = try cachedStatement(forEscapedSQL: sql).reset()
         if let chatRowID {
-            try statement.bind(chatRowID, offset)
+            try statement.bind(chatRowID, limit, offset)
         } else {
-            try statement.bind(offset)
+            try statement.bind(limit, offset)
         }
-        return try statement.mapRowsUntilDone(MappedMessageRow.self).first
+        return try statement.mapRowsUntilDone(MappedMessageRow.self)
     }
 
     func mappedMessageRows(guids: [String]) throws -> [MappedMessageRow] {
@@ -256,6 +408,7 @@ public extension IMDatabase {
                 .flatMap { try mappedMessageRows(guids: Array($0)) }
         }
 
+        let topology = try groupThreadTopology()
         let messageColumns = try tableColumns("message")
         let sql = """
         SELECT
@@ -266,7 +419,8 @@ public extension IMDatabase {
         """
         let statement = try Statement.prepare(escapedSQL: sql, for: database)
         try statement.bind(uniqueGUIDs.map { $0 as any SQLiteBindable })
-        return try statement.mapRowsUntilDone(MappedMessageRow.self)
+        let rawRows = try statement.mapRowsUntilDone(MappedMessageRow.self)
+        return canonicalizeAndDeduplicateMessageRows(rawRows, topology: topology)
     }
 
     func existingMessageGUIDs(among guids: [String]) throws -> Set<String> {
@@ -304,6 +458,7 @@ public extension IMDatabase {
                 .sorted { ($0.date ?? 0) > ($1.date ?? 0) }
         }
 
+        let topology = try groupThreadTopology()
         let messageColumns = try tableColumns("message")
         let sql = """
         SELECT
@@ -315,15 +470,39 @@ public extension IMDatabase {
         """
         let statement = try Statement.prepare(escapedSQL: sql, for: database)
         try statement.bind(uniqueRowIDs.map { $0 as any SQLiteBindable })
-        return try statement.mapRowsUntilDone(MappedMessageRow.self)
+        let rawRows = try statement.mapRowsUntilDone(MappedMessageRow.self)
+        return canonicalizeAndDeduplicateMessageRows(rawRows, topology: topology)
+    }
+
+    private func canonicalizeAndDeduplicateMessageRows(
+        _ rows: [MappedMessageRow],
+        topology: GroupThreadTopology
+    ) -> [MappedMessageRow] {
+        guard !topology.isEmpty else {
+            return rows
+        }
+        var seen = Set<Int>()
+        var result = [MappedMessageRow]()
+        result.reserveCapacity(rows.count)
+        for var row in rows {
+            if let rawThreadID = row.threadID,
+               let cluster = topology.clusterByGUID[rawThreadID] {
+                row.applyCluster(cluster)
+                guard seen.insert(row.rowID).inserted else { continue }
+            }
+            result.append(row)
+        }
+        return result
     }
 
     func mappedLatestMessageRows(chatRowIDs: [Int]) throws -> [String: MappedMessageRow] {
         guard !chatRowIDs.isEmpty else { return [:] }
+        let topology = try groupThreadTopology()
+        let resolvedChatRowIDs = Array(OrderedSet(chatRowIDs.map { topology.clusterByRowID[$0]?.activeRowID ?? $0 }))
         let messageColumns = try tableColumns("message")
         let sql = """
         WITH requested_chat(rowid) AS (
-          VALUES \(rowValuePlaceholders(count: chatRowIDs.count))
+          VALUES \(rowValuePlaceholders(count: resolvedChatRowIDs.count))
         ),
         latest_join AS (
           SELECT
@@ -344,10 +523,16 @@ public extension IMDatabase {
         ORDER BY m.date DESC
         """
         let statement = try Statement.prepare(escapedSQL: sql, for: database)
-        try statement.bind(chatRowIDs.map { $0 as any SQLiteBindable })
+        try statement.bind(resolvedChatRowIDs.map { $0 as any SQLiteBindable })
         return try statement.mapRowsUntilDone(MappedMessageRow.self).reduce(into: [:]) { result, messageRow in
-            guard let threadID = messageRow.threadID else { return }
-            result[threadID] = messageRow
+            guard let rawThreadID = messageRow.threadID else { return }
+            var mapped = messageRow
+            if let cluster = topology.clusterByGUID[rawThreadID] {
+                mapped.applyCluster(cluster)
+                result[cluster.canonicalGUID] = mapped
+            } else {
+                result[rawThreadID] = mapped
+            }
         }
     }
 
@@ -387,6 +572,19 @@ public extension IMDatabase {
 
     func mappedReactionRows(messageGUIDs: [String], chatRowIDs: [Int]) throws -> [MappedReactionMessageRow] {
         guard !messageGUIDs.isEmpty, !chatRowIDs.isEmpty else { return [] }
+        let topology = try groupThreadTopology()
+        let hasClusteredChat = chatRowIDs.contains { topology.clusterByRowID[$0] != nil }
+        if !hasClusteredChat {
+            return try mappedSingletonReactionRows(messageGUIDs: messageGUIDs, chatRowIDs: chatRowIDs)
+        }
+        return try mappedClusteredReactionRows(
+            messageGUIDs: messageGUIDs,
+            chatRowIDs: chatRowIDs,
+            topology: topology
+        )
+    }
+
+    private func mappedSingletonReactionRows(messageGUIDs: [String], chatRowIDs: [Int]) throws -> [MappedReactionMessageRow] {
         let messageColumns = try tableColumns("message")
         let emojiColumn = messageColumns.contains("associated_message_emoji") ? "associated_message_emoji," : ""
         let messageGUIDPlaceholders = messageGUIDs.map { _ in "?" }.joined(separator: ",")
@@ -420,11 +618,95 @@ public extension IMDatabase {
         return try statement.mapRowsUntilDone(MappedReactionMessageRow.self)
     }
 
+    private func mappedClusteredReactionRows(
+        messageGUIDs: [String],
+        chatRowIDs: [Int],
+        topology: GroupThreadTopology
+    ) throws -> [MappedReactionMessageRow] {
+        let uniqueMessageGUIDs = Array(OrderedSet(messageGUIDs))
+        let expandedChatRowIDs = Array(OrderedSet(chatRowIDs.flatMap { topology.memberRowIDs(for: $0) }))
+        let chunkSize = 400
+
+        var minDateByScanChatRowID = [Int: Int]()
+        for guidChunk in uniqueMessageGUIDs.chunks(ofCount: chunkSize) {
+            let guidArray = Array(guidChunk)
+            let messageGUIDPlaceholders = guidArray.map { _ in "?" }.joined(separator: ",")
+            for chatChunk in expandedChatRowIDs.chunks(ofCount: chunkSize) {
+                let chatArray = Array(chatChunk)
+                let chatRowIDPlaceholders = chatArray.map { _ in "?" }.joined(separator: ",")
+                let targetSQL = """
+                SELECT tj.chat_id, COALESCE(MIN(tj.message_date), 0)
+                FROM message AS t
+                CROSS JOIN chat_message_join AS tj
+                WHERE tj.message_id = t.ROWID
+                AND t.guid IN (\(messageGUIDPlaceholders))
+                AND tj.chat_id IN (\(chatRowIDPlaceholders))
+                GROUP BY tj.chat_id
+                """
+                let targetStatement = try Statement.prepare(escapedSQL: targetSQL, for: database)
+                var targetBindings = guidArray.map { $0 as any SQLiteBindable }
+                targetBindings.append(contentsOf: chatArray.map { $0 as any SQLiteBindable })
+                try targetStatement.bind(targetBindings)
+
+                try targetStatement.stepUntilDone { row in
+                    let chatID = try row[0].expectConverting(Int.self)
+                    let minDate = try row[1].expectConverting(Int.self)
+                    // Propagate the earliest target date across all siblings so a reaction
+                    // stored in sibling B still matches a target stored in sibling A.
+                    for siblingRowID in topology.memberRowIDs(for: chatID) {
+                        if let existing = minDateByScanChatRowID[siblingRowID] {
+                            minDateByScanChatRowID[siblingRowID] = min(existing, minDate)
+                        } else {
+                            minDateByScanChatRowID[siblingRowID] = minDate
+                        }
+                    }
+                }
+            }
+        }
+        guard !minDateByScanChatRowID.isEmpty else { return [] }
+
+        let messageColumns = try tableColumns("message")
+        let emojiColumn = messageColumns.contains("associated_message_emoji") ? "associated_message_emoji," : ""
+        var rowsByRowID = [Int: MappedReactionMessageRow]()
+        for guidChunk in uniqueMessageGUIDs.chunks(ofCount: chunkSize) {
+            let guidArray = Array(guidChunk)
+            let messageGUIDPlaceholders = guidArray.map { _ in "?" }.joined(separator: ",")
+            let scanSQL = """
+            SELECT m.ROWID, is_from_me, handle_id, associated_message_type, associated_message_guid, \(emojiColumn) h.id AS participantID, h.person_centric_id AS participantPersonCentricID
+            FROM chat_message_join AS cmj
+            INNER JOIN message AS m ON m.ROWID = cmj.message_id
+            LEFT JOIN handle AS h ON m.handle_id = h.ROWID
+            WHERE cmj.chat_id = ?
+            AND cmj.message_date >= ?
+            AND REPLACE(SUBSTR(associated_message_guid, INSTR(associated_message_guid, '/') + 1), 'bp:', '') IN (\(messageGUIDPlaceholders))
+            ORDER BY m.ROWID ASC
+            """
+            let scanStatement = try Statement.prepare(escapedSQL: scanSQL, for: database)
+            for (scanChatRowID, minDate) in minDateByScanChatRowID {
+                try scanStatement.reset()
+                var bindings: [any SQLiteBindable] = [scanChatRowID, minDate - reactionClockSkewNanoseconds]
+                bindings.append(contentsOf: guidArray.map { $0 as any SQLiteBindable })
+                try scanStatement.bind(bindings)
+                let cluster = topology.clusterByRowID[scanChatRowID]
+                for var row in try scanStatement.mapRowsUntilDone(MappedReactionMessageRow.self) where rowsByRowID[row.rowID] == nil {
+                    if let cluster {
+                        row.applyCluster(cluster)
+                    }
+                    rowsByRowID[row.rowID] = row
+                }
+            }
+        }
+        return rowsByRowID.values.sorted { $0.rowID < $1.rowID }
+    }
+
     func mappedReactionRows(messageGUIDs: [String], chatRowID: Int) throws -> [MappedReactionMessageRow] {
         try mappedReactionRows(messageGUIDs: messageGUIDs, chatRowIDs: [chatRowID])
     }
 
     func mappedReactionRows(messageGUIDs: [String], chatGUID: String) throws -> [MappedReactionMessageRow] {
+        if let cluster = try groupCluster(forGUID: chatGUID) {
+            return try mappedReactionRows(messageGUIDs: messageGUIDs, chatRowIDs: cluster.memberRowIDs)
+        }
         guard let chatRowID = try chat(withGUID: chatGUID)?.id else {
             return []
         }
@@ -451,6 +733,8 @@ private func messageSelectionSQL(messageColumns: [String]) -> String {
         "t.room_name",
         "h.id AS participantID",
         "oh.id AS otherID",
+        "h.person_centric_id AS participantPersonCentricID",
+        "oh.person_centric_id AS otherPersonCentricID",
     ]
     return selections.joined(separator: ",\n")
 }
