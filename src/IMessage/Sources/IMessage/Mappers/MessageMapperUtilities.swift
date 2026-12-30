@@ -88,31 +88,6 @@ func relativeURL(_ value: Any?) -> String? {
     }
 }
 
-func unquote(_ string: String) -> String {
-    if string.first == "“", string.last == "”" {
-        return String(string.dropFirst().dropLast())
-    }
-    return string
-}
-
-func isXHost(_ url: String) -> Bool {
-    guard let host = URL(string: url)?.host else {
-        return false
-    }
-    return host == "twitter.com" || host == "x.com"
-}
-
-private let tweetURLRegex = try! NSRegularExpression(
-    pattern: #"https?://(?:[a-z]+\.)?(?:twitter|x)\.com/(.+?)/status/(\d+)"#
-)
-
-func parseTweetURL(_ url: String) -> (username: String, tweetID: String)? {
-    guard let match = url.firstMatch(against: tweetURLRegex) else {
-        return nil
-    }
-    return (username: match[1], tweetID: match[2])
-}
-
 private let legacyAssetAccountPlaceholder = "$accountID"
 
 private func legacyAssetURLString(path: String) -> String {
