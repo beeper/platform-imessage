@@ -10,7 +10,7 @@ extension MessagesController {
             reaction
         } else {
             // assume an emoji itself was passed (beeper desktop)
-            reactionName.withoutSkinToneModifiers.first.flatMap(Reaction.init(emoji:))
+            reactionName.first.flatMap(Reaction.init(emoji:))
         }
 
         guard let reaction else {
