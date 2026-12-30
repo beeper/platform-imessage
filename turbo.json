@@ -20,10 +20,6 @@
     "build:typescript": {
       "outputs": ["dist/**"]
     },
-    "build:scss": {
-      "inputs": ["src/**/*.scss"],
-      "outputs": ["binaries/*.css"]
-    },
     "typecheck": {
       "dependsOn": ["^typecheck"]
     },
