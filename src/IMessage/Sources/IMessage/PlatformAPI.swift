@@ -880,14 +880,21 @@ public final class PlatformAPI {
     }
 
     private func retryReactionOperation(threadID: String, messageID: String, reaction: String, on: Bool) async throws {
+        let removalPressed = Protected(false)
         try await withMessageSendLock {
             try await performControllerOperation(
                 name: on ? "addReaction" : "removeReaction",
                 retries: 2,
                 prepareAttempt: { try await self.lastMessageRowID() },
-                shouldRetry: { !($0 is ReactionSearchError) }
+                shouldRetry: { shouldRetryReaction(after: $0, removalPressed: removalPressed.read()) }
             ) { controller in
-                try await controller.setReaction(threadID: threadID, messageID: messageID, reactionName: reaction, on: on)
+                try await controller.setReaction(
+                    threadID: threadID,
+                    messageID: messageID,
+                    reactionName: reaction,
+                    on: on,
+                    willPressRemoval: { removalPressed.withLock { $0 = true } }
+                )
             } afterAttempt: { lastRowID in
                 do {
                     _ = try await self.waitForMessageSend(

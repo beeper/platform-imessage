@@ -6,6 +6,14 @@ ls -lah ~/Library/Preferences/com.apple.messages*
 ls -lah ~/Library/Preferences/com.apple.MobileSMS*
 ```
 
+## com.automattic.beeper.desktop.swift-server
+Our own preferences, see `src/IMessage/Sources/IMessage/Defaults.swift`.
+
+```sh
+# macOS 15+: send ❤️ 👍 👎 😂 ‼️ ❓ as classic Tapbacks instead of emoji reactions (off by default, no restart needed)
+defaults write com.automattic.beeper.desktop.swift-server BEEPPreferClassicTapbacks -bool true
+```
+
 ## com.apple.madrid
 
 ## com.apple.MobileSMS
