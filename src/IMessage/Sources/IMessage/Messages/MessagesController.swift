@@ -1376,13 +1376,20 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
         }
     }
 
-    func setReaction(threadID: String, messageCell: MessageCell, reaction: Reaction, on: Bool) async throws {
+    func setReaction(
+        threadID: String,
+        messageCell: MessageCell,
+        request: ReactionRequest,
+        on: Bool,
+        willPressRemoval: () -> Void
+    ) async throws {
+        let reaction = request.reaction
         let startTime = Date()
         defer { log.debug("setReaction took \(startTime.timeIntervalSinceNow * -1000)ms") }
 
         try await withAutomation {
             try await withMessageCell(threadID: threadID, messageCell: messageCell) {
-                if let directAction = try directReactionAction(messageCell: $0, reaction: reaction) {
+                if !request.removesSelectedOnly, let directAction = try directReactionAction(messageCell: $0, reaction: reaction) {
                     try directAction()
                     return
                 }
@@ -1447,6 +1454,17 @@ isMessagesAppResponsive=\(isMessagesAppResponsive)
                             )
                         }
                         try await waitForCharacterPickerPopoverToClose(searchField: searchField)
+                    } else if request.removesSelectedOnly {
+                        try await openReactionPicker(messageCell: $0)
+                        try await request.removeSelected(
+                            from: { try await elements.tapbackPickerCollectionView.children() },
+                            identifier: { try $0.identifier() },
+                            isSelected: { try $0.isSelected() },
+                            press: { try $0.press() },
+                            isPickerOpen: isTapbackPickerOpen,
+                            willPress: willPressRemoval
+                        )
+                        await closeTapbackPicker()
                     } else {
                         try await openReactionPicker(messageCell: $0)
                         let btn = try await { () async throws -> Accessibility.Element in

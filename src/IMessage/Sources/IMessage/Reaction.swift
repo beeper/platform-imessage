@@ -1,10 +1,18 @@
 import EmojiSPI
+import Foundation
+import IMessageCore
 
 struct ReactionSearchError: Error, CustomStringConvertible {
     let emoji: Character
     let underlying: Error
 
     var description: String { "Can't react with \"\(emoji)\": \(underlying)" }
+}
+
+struct ReactionNotActiveError: Error, CustomStringConvertible {
+    let reactionKey: String
+
+    var description: String { "Can't remove \"\(reactionKey)\": it isn't your current reaction on this message" }
 }
 
 enum Reaction {
@@ -77,6 +85,20 @@ enum Reaction {
         }
     }
 
+    /// Creates a classic Tapback from exactly the six emojis that depict one, with or without U+FE0F.
+    /// Skin tones, ZWJ sequences, and text presentation (U+FE0E) are different emojis and return nil.
+    init?(classicTapbackEmoji emoji: String) {
+        switch emoji {
+        /* ❤️ */ case "\u{2764}", "\u{2764}\u{fe0f}": self = .heart
+        /* 👍 */ case "\u{1f44d}", "\u{1f44d}\u{fe0f}": self = .like
+        /* 👎 */ case "\u{1f44e}", "\u{1f44e}\u{fe0f}": self = .dislike
+        /* 😂 */ case "\u{1f602}", "\u{1f602}\u{fe0f}": self = .laugh
+        /* ‼️ */ case "\u{203c}", "\u{203c}\u{fe0f}": self = .emphasize
+        /* ❓ */ case "\u{2753}", "\u{2753}\u{fe0f}": self = .question
+        default: return nil
+        }
+    }
+
     /// Creates a reaction from an arbitrary emoji character.
     ///
     /// Support for arbitrary emojis was added in macOS Sequoia.
@@ -113,6 +135,84 @@ enum Reaction {
         default: return nil
         }
     }
+}
+
+/// What to do in Messages for a reaction key passed by a client.
+struct ReactionRequest {
+    let reaction: Reaction
+    /// Whether to remove through the tapback picker's selected button only. Everything else that
+    /// can remove a reaction toggles it, so would add one that isn't on the message.
+    let removesSelectedOnly: Bool
+    /// Whether `reaction` was requested by its emoji, which removes the custom emoji reaction too.
+    private let isClassicEmoji: Bool
+
+    init?(
+        reactionKey: String,
+        on: Bool,
+        preferClassicTapbacks: Bool,
+        supportsCustomEmojiReactions: Bool = isSequoiaOrUp
+    ) {
+        let preferClassicTapbacks = preferClassicTapbacks && supportsCustomEmojiReactions
+        removesSelectedOnly = !on && preferClassicTapbacks
+
+        if let reaction = Reaction(platformSDKReactionKey: reactionKey) {
+            // try the "legacy" reactions first (keyed by `supported` in platform info)
+            self.reaction = reaction
+            isClassicEmoji = false
+        } else if preferClassicTapbacks, let tapback = Reaction(classicTapbackEmoji: reactionKey) {
+            reaction = tapback
+            isClassicEmoji = true
+        } else if let emoji = reactionKey.first,
+                  let reaction = Reaction(emoji: emoji, supportsCustomEmojiReactions: supportsCustomEmojiReactions) {
+            // assume an emoji itself was passed (beeper desktop)
+            self.reaction = reaction
+            isClassicEmoji = false
+        } else {
+            return nil
+        }
+    }
+
+    /// Whether removing this reaction should remove the selected picker button with this identifier.
+    func removes(tapbackIdentifier identifier: String) -> Bool {
+        reaction.matches(tapbackIdentifier: identifier, allowBaseFallback: true)
+            || (isClassicEmoji && Reaction(classicTapbackEmoji: identifier)?.id == reaction.id)
+    }
+
+    /// Removes the reaction by pressing its selected picker button at most once.
+    ///
+    /// ChatKit's `collectionView:didSelectItemAt:` deselects a selected button before sending the
+    /// removal, and may dismiss the picker. Pressing it again would add the reaction back, so only
+    /// observation is retried. `willPress` runs right before the press, after which callers must not retry.
+    func removeSelected<Button>(
+        from buttons: () async throws -> [Button],
+        identifier: (Button) throws -> String,
+        isSelected: (Button) throws -> Bool,
+        press: (Button) throws -> Void,
+        isPickerOpen: () async -> Bool,
+        willPress: () -> Void,
+        lookupTimeout: TimeInterval = 0.5,
+        observationTimeout: TimeInterval = 1.2
+    ) async throws {
+        let button = try await retry(withTimeout: lookupTimeout, interval: 0.1) { () async throws in
+            try await buttons().first {
+                guard let identifier = try? identifier($0) else { return false }
+                return try removes(tapbackIdentifier: identifier) && isSelected($0)
+            }.orThrow(ReactionNotActiveError(reactionKey: reaction.idOrEmoji))
+        }
+        willPress()
+        try press(button)
+        try await retry(withTimeout: observationTimeout, interval: 0.1) { () async throws in
+            // The button is unreadable once the picker is gone.
+            guard (try? isSelected(button)) == true, await isPickerOpen() else { return }
+            throw ErrorMessage("Could not unreact")
+        }
+    }
+}
+
+/// Whether a failed reaction may be attempted again. Once a removal was pressed it may have gone
+/// through, so replaying it could add the reaction back.
+func shouldRetryReaction(after error: Error, removalPressed: Bool) -> Bool {
+    !removalPressed && !(error is ReactionSearchError || error is ReactionNotActiveError)
 }
 
 extension String {

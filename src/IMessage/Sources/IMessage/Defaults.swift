@@ -88,6 +88,8 @@ enum DefaultsKeys {
     static let editingDelayBeforeFocusing = "BEEPEditingDelayBeforeFocusing"
     /** force all sends through the regular UI automation path instead of the OSA shortcut */
     static let disableOSAFastPath = "BEEPDisableOSAFastPath"
+    /** (macOS 15 and up) send ❤️ 👍 👎 😂 ‼️ ❓ as classic Tapbacks instead of custom emoji reactions, respected on the fly */
+    static let preferClassicTapbacks = "BEEPPreferClassicTapbacks"
 
     static let eventWatcherTraceUnreads = "BEEPEventWatcherTraceUnreads"
     // debugging for FSEvents, waking up when the iMessage SQLite file changes, etc.
@@ -104,7 +106,7 @@ enum Defaults {
     public static let imessage = UserDefaults(suiteName: "com.automattic.beeper.desktop.swift-server")!
     private static let ncPrefs = UserDefaults(suiteName: "com.apple.ncprefs")
 
-    static func registerDefaults() {
+    static func registerDefaults(in store: UserDefaults = imessage) {
         var defaults: [String: Any] = [
             DefaultsKeys.windowCoordination: true,
             DefaultsKeys.dockSuppression: true,
@@ -150,6 +152,7 @@ enum Defaults {
 
             DefaultsKeys.editingDelayBeforeReplacing: 0.5,
             DefaultsKeys.disableOSAFastPath: false,
+            DefaultsKeys.preferClassicTapbacks: false,
 
             DefaultsKeys.eventWatcherTraceUnreads: true,
         ]
@@ -159,10 +162,14 @@ enum Defaults {
         defaults[DefaultsKeys.eventWatcherTraceMessageUpdates] = true
         #endif
 
-        imessage.register(defaults: defaults)
+        store.register(defaults: defaults)
     }
 
     static var shouldCoordinateWindow: Bool { Self.imessage.bool(forKey: DefaultsKeys.windowCoordination) }
+
+    static func prefersClassicTapbacks(in defaults: UserDefaults = imessage) -> Bool {
+        defaults.bool(forKey: DefaultsKeys.preferClassicTapbacks)
+    }
 
     static var shouldSuppressMessagesDock: Bool {
         Self.dockSuppression

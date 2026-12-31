@@ -4,22 +4,24 @@ import IMessageCore
 private let platformOperationsLog = Logger(imessageLabel: "messages-controller-platform-operations")
 
 extension MessagesController {
-    func setReaction(threadID: String, messageID: String, reactionName: String, on: Bool) async throws {
-        let reaction = if let reaction = Reaction(platformSDKReactionKey: reactionName) {
-            // try the "legacy" reactions first (keyed by `supported` in platform info)
-            reaction
-        } else {
-            // assume an emoji itself was passed (beeper desktop)
-            reactionName.first.flatMap(Reaction.init(emoji:))
-        }
-
-        guard let reaction else {
+    func setReaction(
+        threadID: String,
+        messageID: String,
+        reactionName: String,
+        on: Bool,
+        willPressRemoval: () -> Void = {}
+    ) async throws {
+        guard let request = ReactionRequest(
+            reactionKey: reactionName,
+            on: on,
+            preferClassicTapbacks: Defaults.prefersClassicTapbacks()
+        ) else {
             platformOperationsLog.error("couldn't create reaction from provided name: \(reactionName)")
             throw ErrorMessage("Couldn't create reaction from \"\(reactionName)\"")
         }
 
         let messageCell = try resolveMessageCell(threadID: threadID, platformMessageID: messageID)
-        try await setReaction(threadID: threadID, messageCell: messageCell, reaction: reaction, on: on)
+        try await setReaction(threadID: threadID, messageCell: messageCell, request: request, on: on, willPressRemoval: willPressRemoval)
     }
 
     func undoSend(threadID: String, messageID: String) async throws {
