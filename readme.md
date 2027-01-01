@@ -27,7 +27,7 @@ This library powers the iMessage integration on [Beeper](https://www.beeper.com/
 | Send typing indicators | ✅ | ❌<sup>*</sup> |
 | Notify anyway / Focus bypass | ✅ | ❌<sup>*</sup> |
 | Search messages | ✅ | Partial<sup>*</sup> |
-| Group management: rename, add/remove members, leave, update photo | Planned | ❌<sup>*</sup> |
+| Group management: rename, add/remove members, leave, update photo | [Experimental on Tahoe](#group-management) | ❌<sup>*</sup> |
 | Rich sends: effects, subjects, attachment captions | Planned | ❌<sup>*</sup> |
 | Self-hosted relay, REST API, push notifications | No | ✅ |
 
@@ -106,6 +106,24 @@ The shell will automatically subscribe to real-time events (incoming messages, e
 
 > [!NOTE]
 > For arrow-up recall, in development, commands you run are recorded in plain text to `.cli.history.json` at the repo root. This includes the plaintext of any messages sent via `send`/`reply`/`edit`. Released builds do not persist shell history unless `IMESSAGE_CLI_HISTORY_FILE` is set.
+
+## Group management
+
+On macOS 26, `PlatformAPI.changeGroup(threadID:change:)` uses a temporary Messages instance and Accessibility. Use the exact group ID from `chats`. The examples below use a placeholder ID. Group edits are visible to the participants. Test in a disposable group.
+
+```sh
+swift run imessage-cli group 'any;+;chat123' rename "Weekend Plans"
+swift run imessage-cli group 'any;+;chat123' add +12025550123
+swift run imessage-cli group 'any;+;chat123' remove +12025550123
+swift run imessage-cli group 'any;+;chat123' photo 🧪 "test tube" green
+swift run imessage-cli group 'any;+;chat123' preview-leave
+```
+
+The photo command uses the native emoji picker and a background color. Supply one emoji, its lowercase English search phrase, and one of `green`, `pink`, `purple`, `red`, `orange` or `cyan`. The picker must expose the exact emoji and confirm the selected swatch. No Photos library access is required.
+
+This experimental implementation targets English Messages and a US keyboard layout. Member changes currently support +1 phone numbers. Removal and leaving require at least four people including you. The preview cancels at the leave prompt. An actual departure requires `group CHAT_ID leave --confirm-leave` or Swift's `.leave`. Someone else must invite you back.
+
+Leave the Mac unlocked and avoid interacting with the temporary window. The editor checks the selected group and reads back local changes from the Messages database. Unexpected UI, unavailable controls or a delayed sync can leave an operation unconfirmed. Inspect the group before retrying. The library never resubmits a group change automatically.
 
 ## Swift Package Manager
 

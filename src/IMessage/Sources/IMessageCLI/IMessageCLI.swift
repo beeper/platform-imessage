@@ -738,6 +738,48 @@ private let commandDefinitions: [CommandDefinition] = [
         }
     },
     CommandDefinition(
+        name: "group",
+        category: .chat,
+        summary: "Manage an iMessage group in English Messages on macOS Tahoe.",
+        usage: [
+            "group CHAT_ID rename NEW_NAME",
+            "group CHAT_ID add|remove PHONE",
+            "group CHAT_ID photo EMOJI SEARCH_TERM COLOR",
+            "group CHAT_ID preview-leave",
+            "group CHAT_ID leave --confirm-leave"
+        ],
+        examples: [
+            "group 'any;+;chat123' rename Weekend Plans",
+            "group 'any;+;chat123' photo 🧪 \"test tube\" green",
+            "group 'any;+;chat123' preview-leave"
+        ],
+        notes: [
+            "Use an exact chat ID. Member changes require a +1 number. Preview opens and cancels the leave prompt.",
+            "Colors: " + GroupChange.Background.allCases.map(\.rawValue).joined(separator: ", ")
+        ],
+        requiredAuthorization: mutatingAuth
+    ) { args, context in
+        try requireMinArgs(context.command, args, 2)
+        let change: GroupChange
+        switch (args[1], args.count) {
+        case ("rename", 3...): change = .rename(args.dropFirst(2).joined(separator: " "))
+        case ("add", 3): change = .addMember(args[2])
+        case ("remove", 3): change = .removeMember(args[2])
+        case ("photo", 5):
+            guard let color = GroupChange.Background(rawValue: args[4]) else {
+                throw CLIError("Unknown background color. See help group.")
+            }
+            change = .photo(emoji: args[2], search: args[3], background: color)
+        case ("preview-leave", 2): change = .previewLeave
+        case ("leave", 3) where args[2] == "--confirm-leave": change = .leave
+        default: throw CLIError("Invalid group action. See help group.")
+        }
+        try await context.invoke(args: [args[1]]) { api in
+            try await api.changeGroup(threadID: args[0], change: change)
+            return nil
+        }
+    },
+    CommandDefinition(
         name: "create-chat",
         category: .message,
         summary: "Create or resolve a chat for one or more recipients and send the initial message.",
